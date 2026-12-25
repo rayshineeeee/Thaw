@@ -85,6 +85,21 @@ final class AppState {
     /// Observes NSApplication.didChangeScreenParametersNotification, debounced.
     private var screenParametersObservationTask: Task<Void, Never>?
 
+    let windowActions = WindowActions()
+    let settingsWindow = CurrentValueSubject<NSWindow?, Never>(nil)
+
+    /// Follow the actual scene, including late creation and teardown.
+    var settingsWindowVisibility: some Publisher<Bool, Never> {
+        settingsWindow
+            .removeDuplicates()
+            .map { window in
+                window?.publisher(for: \.isVisible).eraseToAnyPublisher()
+                    ?? Just(false).eraseToAnyPublisher()
+            }
+            .switchToLatest()
+            .removeDuplicates()
+    }
+
     /// Track open windows to prevent duplicates
     private var openWindows = Set<IceWindowIdentifier>()
 
@@ -211,7 +226,7 @@ final class AppState {
             guard let self else { return }
             self.openWindows.remove(id)
             self.diagLog.debug("Dismissing window with id: \(id)")
-            EnvironmentValues().dismissWindow(id: id)
+            self.windowActions.setVisible(false, for: id)
         }
     }
 
@@ -289,11 +304,8 @@ final class AppState {
             }
             .store(in: &c)
 
-        publisherForWindow(.settings)
-            .removeNil()
-            .map { $0.publisher(for: \.isVisible) }
-            .switchToLatest()
-            .replaceEmpty(with: false)
+        settingsWindowVisibility
+            .drop(while: { !$0 })
             .throttle(for: 0.1, scheduler: DispatchQueue.main, latest: true)
             .removeDuplicates()
             .sink { [weak self] isPresented in
@@ -436,14 +448,6 @@ final class AppState {
         }
     }
 
-    /// Returns a publisher for the window with the given identifier.
-    func publisherForWindow(_ id: IceWindowIdentifier) -> some Publisher<NSWindow?, Never> {
-        NSApp.publisher(for: \.windows)
-            .map { windows in
-                windows.first { $0.identifier?.rawValue == id.rawValue }
-            }
-    }
-
     func openWindow(_ id: IceWindowIdentifier) {
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -456,7 +460,7 @@ final class AppState {
 
             self.openWindows.insert(id)
             self.diagLog.debug("Opening window with id: \(id)")
-            EnvironmentValues().openWindow(id: id)
+            self.windowActions.setVisible(true, for: id)
 
             try? await Task.sleep(for: .milliseconds(100))
             self.activateForUserWindow(bringingToFront: id)

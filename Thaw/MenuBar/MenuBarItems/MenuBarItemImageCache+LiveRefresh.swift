@@ -232,9 +232,7 @@ extension MenuBarItemImageCache {
                 && isItemHotkeyListExpanded
             if nav.isSearchPresented || isLayoutPane || isHotkeyListVisible {
                 consumerSections = Set(MenuBarSection.Name.allCases)
-            } else if nav.isIceBarPresented,
-                      let current = appState.menuBarManager.iceBarPanel.currentSection
-            {
+            } else if nav.isIceBarPresented, let current = appState.menuBarManager.iceBarPanelIfCreated?.currentSection {
                 consumerSections = [current]
             }
 

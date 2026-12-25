@@ -12,7 +12,14 @@ import Cocoa
 /// A lightweight panel that mimics the native macOS tooltip appearance
 /// but allows full control over display timing.
 final class CustomTooltipPanel: NSPanel {
-    static let shared = CustomTooltipPanel()
+    private(set) static var sharedIfCreated: CustomTooltipPanel?
+
+    static var shared: CustomTooltipPanel {
+        if let sharedIfCreated { return sharedIfCreated }
+        let panel = CustomTooltipPanel()
+        sharedIfCreated = panel
+        return panel
+    }
 
     /// An opaque token identifying the current owner of the tooltip.
     /// Only the owner that showed the tooltip can dismiss it.
@@ -251,7 +258,7 @@ final class CustomTooltipController {
     func cancel() {
         timer?.cancel()
         timer = nil
-        CustomTooltipPanel.shared.dismiss(owner: id)
+        CustomTooltipPanel.sharedIfCreated?.dismiss(owner: id)
     }
 
     @MainActor

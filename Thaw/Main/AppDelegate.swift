@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
         // Bringing Thaw forward for an editor sends a reopen, which isn't a request for Settings.
         let menuBarManager = appState.menuBarManager
-        guard !menuBarManager.layoutEditorPanel.isShown, !menuBarManager.appearanceEditorPanel.isShown else {
+        guard menuBarManager.layoutEditorPanelIfCreated?.isShown != true, menuBarManager.appearanceEditorPanelIfCreated?.isShown != true else {
             appState.diagLog.debug("Ignoring reopen: an editor panel is open")
             return true
         }

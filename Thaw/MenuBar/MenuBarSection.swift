@@ -116,19 +116,19 @@ final class MenuBarSection {
             }
             switch name {
             case .visible, .hidden:
-                return menuBarManager?.iceBarPanel.currentSection != .hidden
+                return menuBarManager?.iceBarPanelIfCreated?.currentSection != .hidden
             case .alwaysHidden:
-                return menuBarManager?.iceBarPanel.currentSection != .alwaysHidden
+                return menuBarManager?.iceBarPanelIfCreated?.currentSection != .alwaysHidden
             }
         }
         switch name {
         case .visible, .hidden:
-            if menuBarManager?.iceBarPanel.currentSection == .hidden {
+            if menuBarManager?.iceBarPanelIfCreated?.currentSection == .hidden {
                 return false
             }
             return desiredState == .hideSection
         case .alwaysHidden:
-            if menuBarManager?.iceBarPanel.currentSection == .alwaysHidden {
+            if menuBarManager?.iceBarPanelIfCreated?.currentSection == .alwaysHidden {
                 return false
             }
             return desiredState == .hideSection
@@ -299,7 +299,7 @@ final class MenuBarSection {
             return
         }
 
-        menuBarManager.iceBarPanel.close()
+        menuBarManager.dismissIceBarPanel()
 
         if Self.needsApplicationMenusHidden(
             mode: preferredPresentationMode,
@@ -331,7 +331,7 @@ final class MenuBarSection {
             return
         }
 
-        menuBarManager.iceBarPanel.close()
+        menuBarManager.dismissIceBarPanel()
         menuBarManager.showOnHoverAllowed = true
 
         for section in menuBarManager.sections {

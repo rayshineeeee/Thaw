@@ -181,7 +181,7 @@ extension MenuBarItemManager {
             throw LayoutResetError.missingAppState
         }
 
-        appState.menuBarManager.iceBarPanel.close()
+        appState.menuBarManager.dismissIceBarPanel()
 
         appState.hidEventManager.stopAll()
         defer {

@@ -287,7 +287,7 @@ final class IceBarPanel: NSPanel {
     }
 
     override func close() {
-        CustomTooltipPanel.shared.dismiss()
+        CustomTooltipPanel.sharedIfCreated?.dismiss()
         cacheTask?.cancel()
         cacheTask = nil
         contentView = nil
@@ -763,11 +763,11 @@ private struct IceBarItemView: View {
             }
             let clickStartTime = Date.now
             IceBarItemView.diagLog.debug("leftClick: user clicked \(item.logString)")
-            let panel = menuBarManager.iceBarPanel
+            let panel = menuBarManager.iceBarPanelIfCreated
             menuBarManager.section(withName: section)?.hide()
             Task {
                 // Wait for the panel to close before checking visibility.
-                await panel.waitUntilClosed(timeout: .milliseconds(200))
+                await panel?.waitUntilClosed(timeout: .milliseconds(200))
                 if let liveItem = await liveOnScreenItem(matching: item, on: displayID) {
                     do {
                         try await itemManager.click(item: liveItem, with: .left)
@@ -792,10 +792,10 @@ private struct IceBarItemView: View {
             guard let itemManager, let menuBarManager else {
                 return
             }
-            let panel = menuBarManager.iceBarPanel
+            let panel = menuBarManager.iceBarPanelIfCreated
             menuBarManager.section(withName: section)?.hide()
             Task {
-                await panel.waitUntilClosed(timeout: .milliseconds(200))
+                await panel?.waitUntilClosed(timeout: .milliseconds(200))
                 if let liveItem = await liveOnScreenItem(matching: item, on: displayID) {
                     do {
                         try await itemManager.click(item: liveItem, with: .right)

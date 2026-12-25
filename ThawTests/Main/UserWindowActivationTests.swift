@@ -62,3 +62,33 @@ struct UserWindowActivationTests {
         #expect(Defaults.DefaultValue.showDockIconWithSettings)
     }
 }
+
+@MainActor
+@Suite("Deferred window actions")
+struct WindowActionsTests {
+    @Test("Registering a scene at login does not open a window")
+    func idleLaunch() {
+        let actions = WindowActions()
+        var events = [Bool]()
+        actions.register(.settings) { events.append($0) }
+        #expect(events.isEmpty)
+        actions.setVisible(true, for: .settings)
+        actions.setVisible(false, for: .settings)
+        actions.setVisible(true, for: .settings)
+        #expect(events == [true, false, true])
+    }
+
+    @Test("Early requests open only their own scene once and can be cancelled")
+    func earlyRequest() {
+        let actions = WindowActions()
+        var events = [Bool]()
+        actions.setVisible(true, for: .permissions)
+        actions.setVisible(true, for: .permissions)
+        actions.setVisible(true, for: .settings)
+        actions.setVisible(false, for: .settings)
+        actions.register(.settings) { events.append($0) }
+        #expect(events.isEmpty)
+        actions.register(.permissions) { events.append($0) }
+        #expect(events == [true])
+    }
+}

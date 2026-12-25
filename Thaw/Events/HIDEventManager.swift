@@ -843,9 +843,7 @@ extension HIDEventManager {
                 // If the always-hidden section is currently showing via the Thaw
                 // Bar, a plain click should close it rather than switch the Thaw
                 // Bar to the hidden section.
-                if appState.menuBarManager.iceBarPanel.currentSection == .alwaysHidden,
-                   let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden)
-                {
+                if appState.menuBarManager.iceBarPanelIfCreated?.currentSection == .alwaysHidden, let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden) {
                     disarmShowOnClickGuard()
                     Task { alwaysHiddenSection.hide() }
                     return
@@ -1010,8 +1008,10 @@ extension HIDEventManager {
         // Only continue if the click is not inside the Thaw Bar, at
         // least one section is visible, and the mouse is not inside
         // the menu bar.
+        if let panel = appState.menuBarManager.iceBarPanelIfCreated, event.window === panel {
+            return
+        }
         guard
-            event.window !== appState.menuBarManager.iceBarPanel,
             appState.menuBarManager.hasVisibleSection,
             !isMouseInsideMenuBar(appState: appState, screen: screen)
         else {
@@ -1234,7 +1234,7 @@ extension HIDEventManager {
         }
 
         // Forward the click to the app menu
-        appState.menuBarManager.iceBarPanel.close()
+        appState.menuBarManager.dismissIceBarPanel()
         for section in appState.menuBarManager.sections {
             section.hide()
         }
@@ -1615,7 +1615,7 @@ extension HIDEventManager {
         tooltipTask?.cancel()
         tooltipTask = nil
         tooltipHoveredWindowID = nil
-        CustomTooltipPanel.shared.dismiss(owner: "menuBar")
+        CustomTooltipPanel.sharedIfCreated?.dismiss(owner: "menuBar")
     }
 
     // MARK: Mouse Location Helpers
@@ -1764,10 +1764,9 @@ extension HIDEventManager {
     /// A Boolean value that indicates whether the mouse pointer is within
     /// the bounds of the Thaw Bar panel.
     func isMouseInsideIceBar(appState: AppState) -> Bool {
-        guard let mouseLocation = MouseHelpers.locationAppKit else {
+        guard let panel = appState.menuBarManager.iceBarPanelIfCreated, let mouseLocation = MouseHelpers.locationAppKit else {
             return false
         }
-        let panel = appState.menuBarManager.iceBarPanel
         // Pad the frame to be more forgiving if the user accidentally
         // moves their mouse outside of the Thaw Bar.
         let paddedFrame = panel.frame.insetBy(dx: -15, dy: -15)

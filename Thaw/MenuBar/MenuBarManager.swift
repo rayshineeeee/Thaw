@@ -11,6 +11,17 @@ import Combine
 import Observation
 import SwiftUI
 
+@MainActor
+private protocol MenuBarPanel: AnyObject {
+    init()
+    func performSetup(with appState: AppState)
+}
+
+extension IceBarPanel: MenuBarPanel {}
+extension MenuBarSearchPanel: MenuBarPanel {}
+extension MenuBarLayoutEditorPanel: MenuBarPanel {}
+extension MenuBarAppearanceEditorPanel: MenuBarPanel {}
+
 /// Manager for the state of the menu bar.
 @MainActor
 @Observable
@@ -43,7 +54,7 @@ final class MenuBarManager {
     private(set) var lastShowTimestamp: ContinuousClock.Instant?
 
     /// Reference to the settings window.
-    private var settingsWindow: NSWindow?
+    private var settingsWindow: NSWindow? { appState?.settingsWindow.value }
 
     @ObservationIgnored
     private let diagLog = DiagLog(category: "MenuBarManager")
@@ -59,10 +70,6 @@ final class MenuBarManager {
     /// @Observable rather than a Combine ObservableObject.
     private var displayConfigurationsObservationTask: Task<Void, Never>?
 
-    /// Task observing settingsWindow, re-subscribing the window's
-    /// isVisible KVO publisher for each new non-nil window.
-    private var settingsWindowObservationTask: Task<Void, Never>?
-
     /// Task observing appearanceManager.configuration for adaptive-color
     /// refresh start/stop.
     private var appearanceConfigurationObservationTask: Task<Void, Never>?
@@ -73,8 +80,6 @@ final class MenuBarManager {
     @MainActor
     deinit {
         displayConfigurationsObservationTask?.cancel()
-        settingsWindowObservationTask?.cancel()
-        settingsWindowVisibilityCancellable?.cancel()
         appearanceConfigurationObservationTask?.cancel()
         itemCacheHotkeyObservationTask?.cancel()
         attentionObservationTask?.cancel()
@@ -91,11 +96,6 @@ final class MenuBarManager {
 
     /// Cancellable for the periodic average-color refresh, active only while settings is visible.
     private var averageColorRefreshCancellable: AnyCancellable?
-
-    /// Cancellable for settingsWindow's isVisible KVO stream, resubscribed
-    /// on each new non-nil settingsWindow value by settingsWindowObservationTask.
-    @ObservationIgnored
-    private var settingsWindowVisibilityCancellable: AnyCancellable?
 
     /// Cancellable for the periodic average-color refresh when adaptive background is active.
     private var adaptiveColorRefreshCancellable: AnyCancellable?
@@ -144,19 +144,33 @@ final class MenuBarManager {
     /// activations from the hide path itself must keep the 25 ms retry.
     private var pendingHideActivationIsAccessory = false
 
-    /// The panel that contains the Thaw Bar interface.
-    let iceBarPanel = IceBarPanel()
+    // Only presentation needs a window. Visibility checks and dismissal
+    // use the optional references so unopened panels never install observers.
+    @ObservationIgnored private(set) var iceBarPanelIfCreated: IceBarPanel?
+    @ObservationIgnored private(set) var searchPanelIfCreated: MenuBarSearchPanel?
+    @ObservationIgnored private(set) var layoutEditorPanelIfCreated: MenuBarLayoutEditorPanel?
+    @ObservationIgnored private(set) var appearanceEditorPanelIfCreated: MenuBarAppearanceEditorPanel?
 
-    /// The panel that contains the menu bar search interface.
-    let searchPanel = MenuBarSearchPanel()
+    var iceBarPanel: IceBarPanel { panel(\.iceBarPanelIfCreated) }
+    var searchPanel: MenuBarSearchPanel { panel(\.searchPanelIfCreated) }
+    var layoutEditorPanel: MenuBarLayoutEditorPanel { panel(\.layoutEditorPanelIfCreated) }
+    var appearanceEditorPanel: MenuBarAppearanceEditorPanel { panel(\.appearanceEditorPanelIfCreated) }
 
-    /// The popover that contains a portable version of the menu bar
-    /// appearance editor interface
-    let appearanceEditorPanel = MenuBarAppearanceEditorPanel()
+    private func panel<Panel: MenuBarPanel>(_ key: ReferenceWritableKeyPath<MenuBarManager, Panel?>) -> Panel {
+        if let panel = self[keyPath: key] { return panel }
+        let panel = Panel()
+        self[keyPath: key] = panel
+        if let appState { panel.performSetup(with: appState) }
+        return panel
+    }
 
-    /// The popover that contains a portable version of the menu bar
-    /// layout editor interface
-    let layoutEditorPanel = MenuBarLayoutEditorPanel()
+    func dismissIceBarPanel() {
+        if let iceBarPanelIfCreated {
+            iceBarPanelIfCreated.close()
+        } else {
+            CustomTooltipPanel.sharedIfCreated?.dismiss()
+        }
+    }
 
     /// The managed sections in the menu bar.
     let sections = [
@@ -174,10 +188,10 @@ final class MenuBarManager {
     func performSetup(with appState: AppState) {
         self.appState = appState
         configureCancellables()
-        iceBarPanel.performSetup(with: appState)
-        searchPanel.performSetup(with: appState)
-        appearanceEditorPanel.performSetup(with: appState)
-        layoutEditorPanel.performSetup(with: appState)
+        iceBarPanelIfCreated?.performSetup(with: appState)
+        searchPanelIfCreated?.performSetup(with: appState)
+        appearanceEditorPanelIfCreated?.performSetup(with: appState)
+        layoutEditorPanelIfCreated?.performSetup(with: appState)
         for section in sections {
             section.performSetup(with: appState)
         }
@@ -274,12 +288,6 @@ final class MenuBarManager {
         }
         .store(in: &c)
 
-        appState?.publisherForWindow(.settings)
-            .sink { [weak self] window in
-                self?.settingsWindow = window
-            }
-            .store(in: &c)
-
         if let appState {
             let displaySettings = appState.settings.displaySettings
             displayConfigurationsObservationTask = Task { [weak self] in
@@ -302,31 +310,21 @@ final class MenuBarManager {
             }
         }
 
-        settingsWindowObservationTask = Task { [weak self] in
-            let changes = observedValues { self?.settingsWindow }
-            for await window in changes {
+        appState?.settingsWindowVisibility
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isVisible in
                 guard let self else { return }
-                guard let window else { continue }
-                settingsWindowVisibilityCancellable = window.publisher(for: \.isVisible)
-                    .removeDuplicates()
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] isVisible in
-                        guard let self else { return }
-                        if isVisible {
-                            updateAverageColorInfo()
-                            // macOS no longer posts a wallpaper change notification.
-                            averageColorRefreshCancellable = Timer.publish(every: 60, tolerance: 10, on: .main, in: .default)
-                                .autoconnect()
-                                .sink { [weak self] _ in
-                                    self?.updateAverageColorInfo()
-                                }
-                        } else {
-                            averageColorRefreshCancellable?.cancel()
-                            averageColorRefreshCancellable = nil
-                        }
+                averageColorRefreshCancellable = nil
+                guard isVisible else { return }
+                updateAverageColorInfo()
+                // macOS no longer posts a wallpaper change notification.
+                averageColorRefreshCancellable = Timer.publish(every: 60, tolerance: 10, on: .main, in: .default)
+                    .autoconnect()
+                    .sink { [weak self] _ in
+                        self?.updateAverageColorInfo()
                     }
             }
-        }
+            .store(in: &c)
 
         // Refresh average color when space or screen changes while settings or adaptive is active.
         Publishers.Merge(
@@ -531,7 +529,7 @@ final class MenuBarManager {
 
                 // A section in the Thaw Bar expands nothing inline. This covers
                 // useThawBarForAlwaysHidden, where only one section is inline.
-                let panelSection = iceBarPanel.currentSection
+                let panelSection = iceBarPanelIfCreated?.currentSection
                 let isShowingHiddenSection = (hiddenSection.map { !$0.isHidden } ?? false)
                     && panelSection != .hidden
                 let isShowingAlwaysHiddenSection = (alwaysHiddenSection.map { !$0.isHidden } ?? false)
@@ -1191,7 +1189,7 @@ final class MenuBarManager {
     }
 
     func dismissLayoutEditorPanel() {
-        layoutEditorPanel.close()
+        layoutEditorPanelIfCreated?.close()
     }
 
     @objc private func showAppearanceEditorPanel() {
@@ -1205,7 +1203,7 @@ final class MenuBarManager {
 
     /// Dismisses the appearance editor panel if it is shown.
     func dismissAppearanceEditorPanel() {
-        appearanceEditorPanel.close()
+        appearanceEditorPanelIfCreated?.close()
     }
 
     func updateLastShowTimestamp() {

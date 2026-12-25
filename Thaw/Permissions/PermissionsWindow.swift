@@ -14,7 +14,7 @@ struct PermissionsWindow: Scene {
     let appState: AppState
 
     var body: some Scene {
-        IceWindow(id: .permissions) {
+        IceWindow(id: .permissions, appState: appState) {
             permissionsContent
                 .onWindowChange { window in
                     guard let window else {

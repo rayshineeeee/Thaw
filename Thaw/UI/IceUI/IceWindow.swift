@@ -17,35 +17,55 @@ struct IceWindow<Content: View>: Scene {
 
     let id: IceWindowIdentifier
 
-    let content: Content
+    let appState: AppState
 
-    /// Builds the content once, when the scene is created.
-    init(id: IceWindowIdentifier, @ViewBuilder content: () -> Content) {
-        self.id = id
-        self.content = content()
-    }
+    @ViewBuilder let content: () -> Content
 
     var body: some Scene {
-        windowScene.once {
-            // SwiftUI doesn't create the NSWindow until first presentation, and we
-            // may need it earlier. Opening and dismissing in one run loop cycle creates
-            // it without showing it.
-            openWindow(id: id)
-            dismissWindow(id: id)
-        }
-    }
-
-    private var windowContentView: some View {
-        content.onWindowChange { window in
-            window?.collectionBehavior.insert(.moveToActiveSpace)
-        }
-    }
-
-    private var windowScene: some Scene {
         Window(id.titleKey, id: id.rawValue) {
-            windowContentView
+            content().onWindowChange { window in
+                window?.collectionBehavior.insert(.moveToActiveSpace)
+                if id == .settings {
+                    appState.settingsWindow.send(window)
+                }
+            }
         }
         .defaultLaunchBehavior(.suppressed)
+        .once {
+            // Capture the scene's live actions without opening either window at login.
+            appState.windowActions.register(id) { [openWindow, dismissWindow, id] visible in
+                if visible {
+                    openWindow(id: id)
+                } else {
+                    dismissWindow(id: id)
+                }
+            }
+        }
+    }
+}
+
+/// A permission request can arrive before SwiftUI has registered its scene.
+/// Only the last requested visibility matters until the action is available.
+@MainActor
+final class WindowActions {
+    private var actions: [IceWindowIdentifier: (Bool) -> Void] = [:]
+    private var pending = Set<IceWindowIdentifier>()
+
+    func register(_ id: IceWindowIdentifier, action: @escaping (Bool) -> Void) {
+        actions[id] = action
+        if pending.remove(id) != nil {
+            action(true)
+        }
+    }
+
+    func setVisible(_ visible: Bool, for id: IceWindowIdentifier) {
+        if let action = actions[id] {
+            action(visible)
+        } else if visible {
+            pending.insert(id)
+        } else {
+            pending.remove(id)
+        }
     }
 }
 

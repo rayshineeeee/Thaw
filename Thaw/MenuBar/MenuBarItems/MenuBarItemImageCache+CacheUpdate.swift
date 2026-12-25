@@ -25,9 +25,7 @@ extension MenuBarItemImageCache {
         if let override {
             return override
         }
-        if appState.navigationState.isIceBarPresented,
-           let iceBarDisplayID = appState.menuBarManager.iceBarPanel.screen?.displayID
-        {
+        if appState.navigationState.isIceBarPresented, let iceBarDisplayID = appState.menuBarManager.iceBarPanelIfCreated?.screen?.displayID {
             return iceBarDisplayID
         }
         return appState.itemManager.itemCache.displayID
@@ -302,9 +300,7 @@ extension MenuBarItemImageCache {
 
         if navSnapshot.isSettingsPresented || navSnapshot.isSearchPresented {
             sectionsNeedingDisplay = MenuBarSection.Name.allCases
-        } else if navSnapshot.isIceBarPresented, let section = appState.menuBarManager.iceBarPanel
-            .currentSection
-        {
+        } else if navSnapshot.isIceBarPresented, let section = appState.menuBarManager.iceBarPanelIfCreated?.currentSection {
             sectionsNeedingDisplay.append(section)
         }
 
