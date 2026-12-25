@@ -6,6 +6,7 @@
 //  Copyright (Thaw) © 2026 Toni Förster
 //  Licensed under the GNU GPLv3
 
+import Combine
 import SwiftUI
 
 // MARK: - IceWindow
@@ -26,7 +27,7 @@ struct IceWindow<Content: View>: Scene {
             content().onWindowChange { window in
                 window?.collectionBehavior.insert(.moveToActiveSpace)
                 if id == .settings {
-                    appState.settingsWindow.send(window)
+                    appState.settingsWindow.observe(window)
                 }
             }
         }
@@ -40,6 +41,28 @@ struct IceWindow<Content: View>: Scene {
                     dismissWindow(id: id)
                 }
             }
+        }
+    }
+}
+
+/// Replay visibility to late subscribers without keeping the last Settings
+/// window and its SwiftUI content alive for the lifetime of the app.
+@MainActor
+final class SettingsWindowTracker {
+    private(set) weak var window: NSWindow?
+    private let isVisible = CurrentValueSubject<Bool, Never>(false)
+    private var observation: AnyCancellable?
+
+    var visibility: some Publisher<Bool, Never> {
+        isVisible.removeDuplicates()
+    }
+
+    func observe(_ window: NSWindow?) {
+        self.window = window
+        observation = window?.publisher(for: \.isVisible)
+            .sink { [isVisible] in isVisible.send($0) }
+        if window == nil {
+            isVisible.send(false)
         }
     }
 }

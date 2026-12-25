@@ -6,7 +6,6 @@
 //  Copyright (Thaw) © 2026 Toni Förster
 //  Licensed under the GNU GPLv3
 
-import AsyncAlgorithms
 import Combine
 import CoreGraphics
 import Observation
@@ -86,19 +85,7 @@ final class AppState {
     private var screenParametersObservationTask: Task<Void, Never>?
 
     let windowActions = WindowActions()
-    let settingsWindow = CurrentValueSubject<NSWindow?, Never>(nil)
-
-    /// Follow the actual scene, including late creation and teardown.
-    var settingsWindowVisibility: some Publisher<Bool, Never> {
-        settingsWindow
-            .removeDuplicates()
-            .map { window in
-                window?.publisher(for: \.isVisible).eraseToAnyPublisher()
-                    ?? Just(false).eraseToAnyPublisher()
-            }
-            .switchToLatest()
-            .removeDuplicates()
-    }
+    let settingsWindow = SettingsWindowTracker()
 
     /// Track open windows to prevent duplicates
     private var openWindows = Set<IceWindowIdentifier>()
@@ -165,11 +152,6 @@ final class AppState {
         diagLog.debug("setupTask: starting MenuBarItemService XPC connection")
         await MenuBarItemService.Connection.shared.start()
         diagLog.debug("setupTask: MenuBarItemService XPC connection started")
-        // Capture is optional: don't block item/manager setup if the helper is slow.
-        Task {
-            await MenuBarCaptureService.Connection.shared.start()
-        }
-        diagLog.debug("setupTask: MenuBarCaptureService XPC start kicked off")
 
         appearanceManager.performSetup(with: self)
         hidEventManager.performSetup(with: self)
@@ -304,7 +286,7 @@ final class AppState {
             }
             .store(in: &c)
 
-        settingsWindowVisibility
+        settingsWindow.visibility
             .drop(while: { !$0 })
             .throttle(for: 0.1, scheduler: DispatchQueue.main, latest: true)
             .removeDuplicates()
@@ -339,76 +321,65 @@ final class AppState {
         }
 
         // No throttle: these flags only flip on user navigation.
-        navigationStateObservationTask = Task { [weak self] in
-            guard let self else { return }
-            let changes = observedValues { [navigationState] in
+        navigationStateObservationTask = Task { [weak self, navigationState] in
+            let changes = observedValues {
                 (navigationState.isAppFrontmost, navigationState.isSettingsPresented)
             }
             for await (isAppFrontmost, isSettingsPresented) in changes {
-                // With app icons on, a capture only lights the screen recording indicator.
-                guard isAppFrontmost, isSettingsPresented, !self.settings.advanced.alwaysUseAppIconForMenuBarItems else { continue }
-                await self.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
-                // Log cache status periodically (only if cache is getting full)
-                if self.imageCache.cacheSize > 15 {
-                    self.imageCache.logCacheStatus("Periodic update")
-                }
-            }
-        }
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard let self else { return }
-            await self.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
-            if self.imageCache.cacheSize > 15 {
-                self.imageCache.logCacheStatus("Periodic update")
-            }
-        }
-
-        // Child models are @Observable, so views need no change forwarding.
-
-        // Notification isn't Sendable, so the stream carries Void and the
-        // screen count is re-read per event.
-        let (screenParameterEvents, screenParameterContinuation) = AsyncStream<Void>.makeStream()
-        screenParametersObservationTask = Task { @MainActor [weak self] in
-            let observer = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { _ in screenParameterContinuation.yield(()) }
-            defer { NotificationCenter.default.removeObserver(observer) }
-            for await _ in screenParameterEvents.debounce(for: .seconds(0.5)) {
                 guard let self else { return }
-                let count = NSScreen.screens.count
-                defer { self.lastKnownScreenCount = count }
-                if count < self.lastKnownScreenCount {
-                    self.diagLog.info("Display disconnected: refresh item cache + cleanup image cache")
-                    // Menu bar geometry is unsettled right after a display change.
-                    // Defer layout restores: Control Center's stale left edge gives
-                    // a negative notch-overflow budget that collapses hidden into
-                    // visible and gets persisted.
-                    self.itemManager.startSettlingPeriod(reason: "displayDisconnect")
-                    // Force item cache rebuild so displayID reflects current
-                    // display geometry (items moved to remaining display).
-                    await self.itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
-                    // Force image cache: remove entries for items no longer
-                    // present, trigger re-capture for current display.
-                    self.imageCache.performCacheCleanup()
-                    await self.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
-                    self.diagLog.info("Cache refresh complete after display disconnect")
-                } else if count > self.lastKnownScreenCount {
-                    self.diagLog.info("Display connected: refresh item cache")
-                    // Defer the saved-layout restore until the menu bar
-                    // geometry settles after the new display attaches; see
-                    // the disconnect branch above for the rationale.
-                    self.itemManager.startSettlingPeriod(reason: "displayConnect")
-                    // Items keep their windowIDs when moving to new display.
-                    // Item cache rebuild picks up new items on the added display.
-                    await self.itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
-                    self.diagLog.info("Item cache refreshed after display connect")
-                }
+                guard isAppFrontmost, isSettingsPresented else { continue }
+                // The pane, bar and search each request their first capture on
+                // presentation. Refocus only refreshes a visible consumer.
+                await self.imageCache.updateCache()
+            }
+        }
+
+        screenParametersObservationTask = debouncedNotificationTask(
+            center: .default,
+            name: NSApplication.didChangeScreenParametersNotification,
+            interval: .milliseconds(500)
+        ) { [weak self] in
+            guard let self else { return }
+            let count = NSScreen.screens.count
+            defer { self.lastKnownScreenCount = count }
+            if count < self.lastKnownScreenCount {
+                self.diagLog.info("Display disconnected: refresh item cache + cleanup image cache")
+                // Menu bar geometry is unsettled right after a display change.
+                // Defer layout restores: Control Center's stale left edge gives
+                // a negative notch-overflow budget that collapses hidden into
+                // visible and gets persisted.
+                self.itemManager.startSettlingPeriod(reason: "displayDisconnect")
+                // Force item cache rebuild so displayID reflects current
+                // display geometry (items moved to remaining display).
+                await self.itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
+                // Force image cache: remove entries for items no longer
+                // present, trigger re-capture for current display.
+                self.imageCache.performCacheCleanup()
+                await self.imageCache.refreshVisibleConsumersOrPrewarmLayoutCache(
+                    allowBackgroundCapture: !self.settings.advanced.alwaysUseAppIconForMenuBarItems
+                )
+                self.diagLog.info("Cache refresh complete after display disconnect")
+            } else if count > self.lastKnownScreenCount {
+                self.diagLog.info("Display connected: refresh item cache")
+                // Defer the saved-layout restore until the menu bar
+                // geometry settles after the new display attaches; see
+                // the disconnect branch above for the rationale.
+                self.itemManager.startSettlingPeriod(reason: "displayConnect")
+                // Items keep their windowIDs when moving to new display.
+                // Item cache rebuild picks up new items on the added display.
+                await self.itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
+                self.diagLog.info("Item cache refreshed after display connect")
             }
         }
 
         cancellables = c
+    }
+
+    @MainActor
+    deinit {
+        navigationStateObservationTask?.cancel()
+        hidEventManagerObservationTask?.cancel()
+        screenParametersObservationTask?.cancel()
     }
 
     /// Relaunches the current app instance silently.

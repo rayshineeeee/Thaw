@@ -17,7 +17,6 @@ extension MenuBarCaptureService {
         static let shared = Connection()
 
         private let session: Session
-        private let queue: DispatchQueue
         private let diagLog: DiagLog
         private let requestIDs = OSAllocatedUnfairLock(initialState: UInt64(0))
 
@@ -26,9 +25,9 @@ extension MenuBarCaptureService {
             /// Only one send at a time, or they can arrive out of order and
             /// leave the helper on a rotated-away file.
             var isSending = false
-            /// Set when the session is replaced, since a recycled helper
-            /// starts from scratch.
-            var isPending = false
+            /// The first real capture launches the helper and supplies its
+            /// retention policy. A recycled helper needs that policy again.
+            var isPending = true
             /// Until told about a rotation, the helper writes to a segment
             /// retention will delete.
             var syncedLogFile: URL?
@@ -48,13 +47,7 @@ extension MenuBarCaptureService {
             self.session = Session(queue: queue, diagLog: diagLog) {
                 loggingSync.withLock { $0.isPending = true }
             }
-            self.queue = queue
             self.diagLog = diagLog
-        }
-
-        func start() async {
-            await syncLogging()
-            _ = await session.sendAsync(request: .start)
         }
 
         /// Points the helper at the current log file (or turns file logging
@@ -64,7 +57,7 @@ extension MenuBarCaptureService {
         /// back to OSLog only. Sent even with logging off so the helper
         /// prunes by the app's rules. The file is read at send time, since a
         /// concurrent caller returns early and relies on the running sender.
-        func syncLogging() async {
+        private func syncLogging() async {
             // One sender at a time, or an older configuration can land last.
             let isSender = loggingSync.withLock { state -> Bool in
                 state.isPending = true
@@ -106,8 +99,12 @@ extension MenuBarCaptureService {
         }
 
         func recycle() async {
-            _ = await session.sendAsync(request: .recycle)
-            session.cancel(reason: "recycle")
+            // The owner may already be cancelled when its last capture ends.
+            // Finish sending the exit request before dropping the session.
+            await Task { [session] in
+                _ = await session.sendAsync(request: .recycle)
+                session.cancel(reason: "recycle")
+            }.value
         }
 
         func capture(
@@ -115,6 +112,7 @@ extension MenuBarCaptureService {
             scale: CGFloat,
             option: CGWindowImageOption
         ) async -> [Frame] {
+            guard !Task.isCancelled, !windowIDs.isEmpty else { return [] }
             // Checked here, not on rotation: the helper is launched on
             // demand, and a rotation push would spin one up for nothing.
             let logFile = DiagnosticLogger.shared.currentLogFile
@@ -128,6 +126,7 @@ extension MenuBarCaptureService {
             ) {
                 return frames
             }
+            guard !Task.isCancelled else { return [] }
             session.cancel(reason: "retry after interruption")
             return await sendCapture(
                 windowIDs: windowIDs,
@@ -203,10 +202,11 @@ extension MenuBarCaptureService {
             }
 
             @available(macOS 26.0, *)
-            func getSession() throws -> XPCSession {
+            func getSession(createIfNeeded: Bool) throws -> XPCSession? {
                 if let session = slot.withLock({ $0.session }) {
                     return session
                 }
+                guard createIfNeeded else { return nil }
                 let generation = slot.withLock { state -> UInt64 in
                     state.generation += 1
                     return state.generation
@@ -285,12 +285,19 @@ extension MenuBarCaptureService {
         }
 
         func sendAsync(request: Request) async -> Response? {
+            guard !Task.isCancelled else { return nil }
+            // Closing a panel that only used on-screen images must not
+            // launch an offscreen capture helper just to ask it to quit.
+            let createIfNeeded = request != .recycle
             guard #available(macOS 26.0, *) else {
-                return await legacyConnection.send(request, as: Response.self)
+                return await legacyConnection.send(request, as: Response.self, createIfNeeded: createIfNeeded)
             }
             let xpcSession: XPCSession
             do {
-                xpcSession = try storage.withLock { try $0.getSession() }
+                guard let session = try storage.withLock({ try $0.getSession(createIfNeeded: createIfNeeded) }) else {
+                    return nil
+                }
+                xpcSession = session
             } catch {
                 diagLog.error("Failed to get or create capture XPC session: \(error)")
                 return nil

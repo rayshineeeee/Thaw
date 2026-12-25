@@ -6,6 +6,7 @@
 //  Licensed under the GNU GPLv3
 
 import AppKit
+import Combine
 import Testing
 @testable import Thaw
 
@@ -90,5 +91,74 @@ struct WindowActionsTests {
         #expect(events.isEmpty)
         actions.register(.permissions) { events.append($0) }
         #expect(events == [true])
+    }
+}
+
+@MainActor
+@Suite("Settings window lifetime")
+struct SettingsWindowTrackerTests {
+    /// Exercise AppKit's visibility publisher without putting windows on the user's screen.
+    private final class Panel: NSPanel {
+        private var testVisibility = false
+
+        override var isVisible: Bool { testVisibility }
+
+        func setTestVisibility(_ value: Bool) {
+            willChangeValue(forKey: "visible")
+            testVisibility = value
+            didChangeValue(forKey: "visible")
+        }
+    }
+
+    private func makePanel() -> Panel {
+        let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.isReleasedWhenClosed = false
+        return panel
+    }
+
+    @Test("Closing a window releases it even when subscribers and tracker remain alive")
+    func releaseAfterClose() {
+        let tracker = SettingsWindowTracker()
+        var events = [Bool]()
+        let observer = tracker.visibility.sink { events.append($0) }
+        defer { observer.cancel() }
+        weak var retained: NSWindow?
+        autoreleasepool {
+            let panel = makePanel()
+            retained = panel
+            tracker.observe(panel)
+            panel.setTestVisibility(true)
+            panel.setTestVisibility(false)
+            panel.close()
+        }
+        #expect(events == [false, true, false])
+        #expect(retained == nil)
+        #expect(tracker.window == nil)
+    }
+
+    @Test("Detaching resets visibility and only the new window can publish after reopening")
+    func detachAndReopen() {
+        let tracker = SettingsWindowTracker()
+        let first = makePanel()
+        let second = makePanel()
+        defer {
+            first.close()
+            second.close()
+        }
+        tracker.observe(first)
+        first.setTestVisibility(true)
+        var events = [Bool]()
+        let observer = tracker.visibility.sink { events.append($0) }
+        defer { observer.cancel() }
+        tracker.observe(nil)
+        tracker.observe(second)
+        second.setTestVisibility(true)
+        first.setTestVisibility(false)
+        #expect(tracker.window === second)
+        #expect(events == [true, false, true])
+        second.setTestVisibility(false)
+        second.setTestVisibility(true)
+        second.setTestVisibility(false)
+        #expect(events == [true, false, true, false, true, false])
     }
 }

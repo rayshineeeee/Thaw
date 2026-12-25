@@ -14,17 +14,20 @@ import Testing
 /// .adaptive and .adaptiveGradient are both adaptive, but only the
 /// gradient renders from a palette. Treating them as one state leaves the bar
 /// on its average-color fallback until an unrelated poll fires.
+@MainActor
 @Suite("Adaptive capture refresh")
 struct AdaptiveCaptureRefreshTests {
     private func requirements(
         tintKind: MenuBarTintKind = .noTint,
         backgroundKind: MenuBarBackgroundKind = .none,
-        tintOpacity: Double = 0.2
+        tintOpacity: Double = 0.2,
+        shape: MenuBarShapeKind = .full
     ) -> MenuBarManager.AdaptiveCaptureRequirements {
-        var configuration = MenuBarAppearancePartialConfiguration.defaultConfiguration
-        configuration.tintKind = tintKind
-        configuration.backgroundKind = backgroundKind
-        configuration.tintOpacity = tintOpacity
+        var configuration = MenuBarAppearanceConfigurationV2.defaultConfiguration
+        configuration.shapeKind = shape
+        configuration.staticConfiguration.tintKind = tintKind
+        configuration.staticConfiguration.backgroundKind = backgroundKind
+        configuration.staticConfiguration.tintOpacity = tintOpacity
         return MenuBarManager.AdaptiveCaptureRequirements(configuration: configuration)
     }
 
@@ -61,6 +64,31 @@ struct AdaptiveCaptureRefreshTests {
     }
 
     // MARK: - Refresh Transitions
+
+    @Test("Removing and restoring the shape stops and restarts its saved adaptive tint")
+    func shapeChangesAloneControlCapture() {
+        for tint in [MenuBarTintKind.adaptive, .adaptiveGradient] {
+            let hidden = requirements(tintKind: tint, shape: .noShape)
+            #expect(!hidden.needsAverageColor)
+            #expect(!hidden.needsPalette)
+            for shape in [MenuBarShapeKind.full, .split, .notch] {
+                let visible = requirements(tintKind: tint, shape: shape)
+                #expect(MenuBarManager.adaptiveRefreshAction(from: visible, to: hidden) == .stop)
+                #expect(MenuBarManager.adaptiveRefreshAction(from: hidden, to: visible) == .start)
+            }
+        }
+    }
+
+    @Test("An adaptive background without a shape keeps only the menu bar strip")
+    func hiddenGradientPreservesAdaptiveBackground() {
+        let visible = requirements(tintKind: .adaptiveGradient, backgroundKind: .adaptive)
+        let hidden = requirements(tintKind: .adaptiveGradient, backgroundKind: .adaptive, shape: .noShape)
+        #expect(hidden.needsAverageColor)
+        #expect(!hidden.needsPalette)
+        #expect(MenuBarManager.adaptiveRefreshAction(from: visible, to: hidden) == .recapture)
+        #expect(MenuBarManager.adaptiveRefreshAction(from: hidden, to: visible) == .recapture)
+        #expect(hidden == requirements(backgroundKind: .adaptive, shape: .noShape))
+    }
 
     @Test("Switching between the two adaptive tints captures right away")
     func switchingBetweenAdaptiveTintsCaptures() {

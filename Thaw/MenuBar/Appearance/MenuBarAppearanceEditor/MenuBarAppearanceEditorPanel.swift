@@ -21,8 +21,7 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
 
     private weak var appState: AppState?
 
-    /// Storage for internal observers.
-    private var cancellables = Set<AnyCancellable>()
+    private var appearanceObserver: AnyCancellable?
 
     /// Observes appearanceManager.effectiveConfiguration to keep the
     /// popover's content size in sync.
@@ -46,7 +45,6 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
     /// Sets up the popover.
     func performSetup(with appState: AppState) {
         self.appState = appState
-        configureObservers(with: appState)
     }
 
     /// Shows the popover on the given screen.
@@ -71,20 +69,23 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
     /// Closes the popover if it is shown.
     func close() {
         popover?.performClose(nil)
-        popover = nil
+        releasePopover()
     }
 
     // MARK: NSPopoverDelegate
 
     func popoverWillShow(_: Notification) {
         NSColorPanel.shared.hidesOnDeactivate = false
+        if let appState {
+            configureObservers(with: appState)
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
         guard popover == nil || (notification.object as? NSPopover) === popover else {
             return
         }
-        popover = nil
+        releasePopover()
         anchorWindow.orderOut()
         NSColorPanel.shared.hidesOnDeactivate = true
         NSColorPanel.shared.close()
@@ -92,22 +93,25 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
 
     // MARK: Private
 
-    private func configureObservers(with appState: AppState) {
-        var c = Set<AnyCancellable>()
+    private func releasePopover() {
+        appearanceObserver = nil
+        appearanceConfigurationObservationTask?.cancel()
+        appearanceConfigurationObservationTask = nil
+        popover = nil
+    }
 
-        NSApp.publisher(for: \.effectiveAppearance)
+    private func configureObservers(with appState: AppState) {
+        appearanceObserver = NSApp.publisher(for: \.effectiveAppearance)
             .sink { [weak self] appearance in
                 self?.popover?.appearance = appearance
             }
-            .store(in: &c)
-
-        cancellables = c
 
         appearanceConfigurationObservationTask?.cancel()
         appearanceConfigurationObservationTask = Task { [weak self, weak appState] in
+            guard !Task.isCancelled else { return }
             let changes = observedValues { appState?.appearanceManager.effectiveConfiguration }
             for await _ in changes {
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 self.updateContentSize()
             }
         }
@@ -142,34 +146,15 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
 @MainActor
 private final class MenuBarAppearanceEditorHostingController: NSHostingController<MenuBarAppearanceEditorContentView> {
     private weak var appState: AppState?
-    private var cancellables = Set<AnyCancellable>()
-
-    /// Observes appearanceManager.effectiveConfiguration to keep the
-    /// preferred content size in sync.
-    private var appearanceConfigurationObservationTask: Task<Void, Never>?
 
     init(appState: AppState, onDone: (() -> Void)?) {
         self.appState = appState
         super.init(rootView: MenuBarAppearanceEditorContentView(appState: appState, onDone: onDone))
-        updatePreferredContentSize()
-
-        appearanceConfigurationObservationTask = Task { [weak self, weak appState] in
-            let changes = observedValues { appState?.appearanceManager.effectiveConfiguration }
-            for await _ in changes {
-                guard let self else { return }
-                self.updatePreferredContentSize()
-            }
-        }
     }
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    @MainActor
-    deinit {
-        appearanceConfigurationObservationTask?.cancel()
     }
 
     func updatePreferredContentSize() {

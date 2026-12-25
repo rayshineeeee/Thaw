@@ -82,6 +82,23 @@ struct LegacyXPCConnectionTests {
         #expect(response == .start)
     }
 
+    @Test("Recycling uses the current helper without launching a new process")
+    func recycleOnlyExistingConnection() async {
+        let queue = DispatchQueue(label: "LegacyXPCConnectionTests.recycle")
+        let echo = EchoListener(queue: queue, response: .recycle)
+        let connection = Self.makeConnection(to: echo, queue: queue)
+        defer { connection.cancel() }
+        func recycle() async -> MenuBarCaptureService.Response? {
+            await connection.send(MenuBarCaptureService.Request.recycle, as: MenuBarCaptureService.Response.self, createIfNeeded: false)
+        }
+
+        #expect(await recycle() == nil)
+        _ = await connection.send(MenuBarCaptureService.Request.start, as: MenuBarCaptureService.Response.self)
+        #expect(await recycle() == .recycle)
+        connection.cancel()
+        #expect(await recycle() == nil)
+    }
+
     @Test("An empty reply comes back as nil")
     func emptyReply() async {
         let queue = DispatchQueue(label: "LegacyXPCConnectionTests.emptyReply")

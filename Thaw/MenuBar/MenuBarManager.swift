@@ -54,7 +54,7 @@ final class MenuBarManager {
     private(set) var lastShowTimestamp: ContinuousClock.Instant?
 
     /// Reference to the settings window.
-    private var settingsWindow: NSWindow? { appState?.settingsWindow.value }
+    private var settingsWindow: NSWindow? { appState?.settingsWindow.window }
 
     @ObservationIgnored
     private let diagLog = DiagLog(category: "MenuBarManager")
@@ -310,7 +310,7 @@ final class MenuBarManager {
             }
         }
 
-        appState?.settingsWindowVisibility
+        appState?.settingsWindow.visibility
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isVisible in
                 guard let self else { return }
@@ -433,7 +433,7 @@ final class MenuBarManager {
                 for await config in changes {
                     guard let self else { return }
                     guard let config else { continue }
-                    let requirements = AdaptiveCaptureRequirements(configuration: config.current)
+                    let requirements = AdaptiveCaptureRequirements(configuration: config)
                     let action = Self.adaptiveRefreshAction(from: previousRequirements, to: requirements)
                     previousRequirements = requirements
                     switch action {
@@ -459,6 +459,8 @@ final class MenuBarManager {
                     case .stop:
                         adaptiveColorRefreshCancellable?.cancel()
                         adaptiveColorRefreshCancellable = nil
+                        wakePollTimer = nil
+                        wakePollPrevColors = nil
                         wallpaperChangeMonitor.stop()
                     }
                 }
@@ -625,9 +627,14 @@ final class MenuBarManager {
             needsAverageColor || needsPalette
         }
 
-        init(configuration: MenuBarAppearancePartialConfiguration) {
-            needsAverageColor = configuration.backgroundKind == .adaptive || configuration.tintKind.isAdaptive
-            needsPalette = configuration.tintKind == .adaptiveGradient
+        @MainActor
+        init(configuration: MenuBarAppearanceConfigurationV2) {
+            let current = configuration.current
+            // Removing the shape hides its tint but keeps it saved. The
+            // independent background still draws across the menu bar.
+            let tint = configuration.shapeKind == .noShape ? MenuBarTintKind.noTint : current.tintKind
+            needsAverageColor = current.backgroundKind == .adaptive || tint.isAdaptive
+            needsPalette = tint == .adaptiveGradient
         }
     }
 
@@ -667,9 +674,7 @@ final class MenuBarManager {
     /// on adaptive color gets its samples.
     private var adaptiveCaptureRequirements: AdaptiveCaptureRequirements? {
         guard let appState else { return nil }
-        return AdaptiveCaptureRequirements(
-            configuration: appState.appearanceManager.effectiveConfiguration.current
-        )
+        return AdaptiveCaptureRequirements(configuration: appState.appearanceManager.effectiveConfiguration)
     }
 
     /// Updates the averageColorInfo and averageColors properties with
@@ -687,15 +692,12 @@ final class MenuBarManager {
     /// overtaken by a newer one publishes nothing, so a read can still be
     /// incomplete while the newer pass is in flight.
     func updateAverageColorInfoAsync() async {
-        guard let appState, !areDisplaysAsleep else { return }
+        guard let appState, !areDisplaysAsleep, let requirements = adaptiveCaptureRequirements else { return }
 
         let isSettingsVisible = settingsWindow?.isVisible == true
         let isIceBarVisible = appState.navigationState.isIceBarPresented
         let isSearchVisible = appState.navigationState.isSearchPresented
         let anyIceBarEnabled = appState.settings.displaySettings.isIceBarEnabledOnAnyDisplay
-        let requirements = AdaptiveCaptureRequirements(
-            configuration: appState.appearanceManager.effectiveConfiguration.current
-        )
         let isAdaptiveActive = requirements.isAdaptive
 
         guard isSettingsVisible || isIceBarVisible || isSearchVisible || anyIceBarEnabled || isAdaptiveActive else {
@@ -803,6 +805,7 @@ final class MenuBarManager {
                 if attempt > 0 {
                     try? await Task.sleep(for: .seconds(1))
                 }
+                guard self.adaptiveCaptureRequirements?.isAdaptive == true else { return }
                 await self.updateAverageColorInfoAsync()
                 if self.hasCompleteAdaptiveCapture() {
                     return

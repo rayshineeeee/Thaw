@@ -51,7 +51,8 @@ final nonisolated class LegacyXPCConnection: @unchecked Sendable {
     /// reply carries no payload, or the task is cancelled.
     func send<Response: Decodable & Sendable>(
         _ request: some Encodable,
-        as _: Response.Type
+        as _: Response.Type,
+        createIfNeeded: Bool = true
     ) async -> Response? {
         let message = xpc_dictionary_create(nil, nil, 0)
         do {
@@ -60,7 +61,7 @@ final nonisolated class LegacyXPCConnection: @unchecked Sendable {
             diagLog.error("Legacy XPC request encode failed: \(error)")
             return nil
         }
-        guard let connection = currentConnection() else { return nil }
+        guard let connection = currentConnection(createIfNeeded: createIfNeeded) else { return nil }
         let sendable = SendableXPCObject(object: message)
 
         typealias Cont = CheckedContinuation<Response?, Never>
@@ -100,12 +101,13 @@ final nonisolated class LegacyXPCConnection: @unchecked Sendable {
         xpc_connection_cancel(connection.object)
     }
 
-    private func currentConnection() -> SendableXPCObject? {
+    private func currentConnection(createIfNeeded: Bool) -> SendableXPCObject? {
         creation.lock()
         defer { creation.unlock() }
         if let connection = slot.withLock({ $0.connection }) {
             return connection
         }
+        guard createIfNeeded else { return nil }
         let generation = slot.withLock { state -> UInt64 in
             state.generation += 1
             return state.generation
