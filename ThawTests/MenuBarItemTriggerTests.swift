@@ -226,6 +226,38 @@ struct MenuBarItemTriggerTests {
         #expect(!SystemStateMonitor.shouldIncludeMountedVolume(isInternal: true, isRemovable: false, isNetwork: false))
     }
 
+    @Test("A stalled system query keeps one follow-up and discards superseded flags", arguments: [false, true])
+    func coalescesStalledPolls(reconfigured: Bool) async throws {
+        let monitor = SystemStateMonitor()
+        let gate = AsyncStream<Void>.makeStream()
+        var samples = [Int]()
+        var finished = false
+        await withCheckedContinuation { started in
+            monitor.schedulePoll {
+                // The system query does not respond to cancellation of the waiter.
+                await Task.detached {
+                    started.resume()
+                    for await _ in gate.stream { break }
+                }.value
+                if !Task.isCancelled { samples.append(0) }
+                finished = true
+            }
+        }
+        for tick in 1 ... 20 {
+            monitor.schedulePoll(reconfigured: reconfigured && tick == 10) {
+                #expect(finished)
+                samples.append(tick)
+            }
+        }
+        gate.continuation.finish()
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while samples.last != 20, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(samples == (reconfigured ? [20] : [0, 20]))
+    }
+
     @Test("A tunnel with a routable address counts as an active VPN")
     func tunnelInterfaceWithRoutableAddressIsVPN() {
         typealias Address = SystemStateMonitor.InterfaceAddress

@@ -58,7 +58,7 @@ final class PresentationMonitor {
         guard screenParametersTask == nil else { return }
 
         // The task owns the observer token, so nothing non-Sendable is stored.
-        let (events, continuation) = AsyncStream<Void>.makeStream()
+        let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         screenParametersTask = Task { @MainActor [weak self] in
             let observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification,

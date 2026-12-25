@@ -193,9 +193,7 @@ struct ConcurrencyHelpersTests {
     }
 }
 
-/// Covers debouncedNotificationTask: the observer → AsyncChannel →
-/// .debounce(for:) wiring that ProfileManager's setup builds its
-/// notification tasks from.
+/// Covers the debounced notification tasks that ProfileManager installs.
 ///
 /// Each case posts into a private NotificationCenter. Presence is asserted
 /// by polling against a generous deadline; absence after a settle window
@@ -203,6 +201,9 @@ struct ConcurrencyHelpersTests {
 @Suite("Debounced notification tasks", .timeLimit(.minutes(1)))
 @MainActor
 struct DebouncedNotificationTaskTests {
+    private final class Payload: Sendable {}
+    @TaskLocal private static var payload: Payload?
+
     /// Short enough to keep the suite fast, long enough that a burst of
     /// synchronous posts lands well inside one debounce window.
     private static let interval: Duration = .milliseconds(50)
@@ -280,5 +281,25 @@ struct DebouncedNotificationTaskTests {
         try await Task.sleep(for: Self.settleWindow)
 
         #expect(runs.withLock { $0 } == 0)
+    }
+
+    @Test("Cancelling before the first receive releases pending notifications")
+    func cancellationReleasesPendingSend() async throws {
+        let center = NotificationCenter()
+        let name = Notification.Name("test.debounce.pending")
+        let task = debouncedNotificationTask(center: center, name: name, interval: Self.interval) {}
+
+        // A task spawned by the observer inherits the posting task's value.
+        // Cancel before yielding the main actor so no receiver is ready yet.
+        weak var probe: Payload?
+        Self.$payload.withValue(Payload()) {
+            probe = Self.payload
+            center.post(name: name, object: nil)
+        }
+        task.cancel()
+        await task.value
+
+        try await poll { probe == nil }
+        #expect(probe == nil)
     }
 }

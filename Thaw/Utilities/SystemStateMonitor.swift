@@ -50,8 +50,9 @@ final class SystemStateMonitor: ObservableObject {
     private let energyModeMonitor = EnergyModeMonitor()
     private var pathMonitor: NWPathMonitor?
 
-    /// The in-flight off-main polling round, so a slow sample cannot stack.
+    /// The in-flight off-main polling round and at most one follow-up.
     private var polledSampleTask: Task<Void, Never>?
+    private var pendingPoll: (@MainActor () async -> Void)?
 
     private var pollTimer: Timer?
 
@@ -136,7 +137,7 @@ final class SystemStateMonitor: ObservableObject {
         setPolling(needsPoll)
 
         // Run one immediate sample so newly enabled sources populate now.
-        samplePolledSources()
+        samplePolledSources(reconfigured: true)
     }
 
     // MARK: State update
@@ -509,7 +510,7 @@ final class SystemStateMonitor: ObservableObject {
         var isMicrophoneInUse = false
     }
 
-    private func samplePolledSources() {
+    private func samplePolledSources(reconfigured: Bool = false) {
         guard let flags else { return }
 
         let wantsAudio = flags.isEnabled(.audioOutput)
@@ -527,11 +528,30 @@ final class SystemStateMonitor: ObservableObject {
             refreshBluetoothState()
         }
 
+        if reconfigured, polledSampleTask != nil {
+            // A blocked device query must not hold a disabled condition open.
+            update {
+                if !wantsAudio { $0.audioOutputDeviceName = nil }
+                if !wantsVPN { $0.isVPNActive = false }
+                if !wantsSSID { $0.wifiSSID = nil }
+                if !wantsFocus {
+                    $0.isFocusActive = false
+                    $0.activeFocusModeName = nil
+                }
+                if !wantsRecording {
+                    $0.isCameraInUse = false
+                    $0.isMicrophoneInUse = false
+                }
+                if !flags.isEnabled(.bluetooth) { $0.connectedBluetoothDeviceNames = [] }
+                $0.currentLatitude = coordinate?.latitude
+                $0.currentLongitude = coordinate?.longitude
+            }
+        }
+
         // Off the main actor: every sampler blocks (Focus reads a file, recording checks
         // enumerate every CoreMediaIO/CoreAudio device, the rest are sync system queries),
         // which at a 5s cadence stalls the whole app.
-        polledSampleTask?.cancel()
-        polledSampleTask = Task { @MainActor [weak self] in
+        schedulePoll(reconfigured: reconfigured) { [weak self] in
             let sample = await Task.detached(priority: .utility) {
                 PolledSample(
                     audioOutputDeviceName: wantsAudio ? Self.defaultAudioOutputDeviceName() : nil,
@@ -560,6 +580,24 @@ final class SystemStateMonitor: ObservableObject {
                 if self.flags?.isEnabled(.bluetooth) != true {
                     $0.connectedBluetoothDeviceNames = []
                 }
+            }
+        }
+    }
+
+    /// Cancelling the waiter cannot interrupt the detached system query.
+    /// Ordinary ticks keep the in-flight result. A flag change discards it.
+    func schedulePoll(reconfigured: Bool = false, _ sample: @escaping @MainActor () async -> Void) {
+        if let polledSampleTask {
+            if reconfigured { polledSampleTask.cancel() }
+            pendingPoll = sample
+            return
+        }
+        polledSampleTask = Task { [weak self] in
+            if !Task.isCancelled { await sample() }
+            guard let self else { return }
+            self.polledSampleTask = nil
+            if let pending = self.pendingPoll.take() {
+                self.schedulePoll(pending)
             }
         }
     }

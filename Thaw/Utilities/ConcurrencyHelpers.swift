@@ -12,8 +12,7 @@ import Observation
 
 // MARK: - Debounced Notification Task
 
-/// Starts a MainActor task that feeds center notifications into a debounced
-/// AsyncChannel and runs action once per burst coalesced over interval.
+/// Runs action once after a burst of notifications settles.
 ///
 /// The observer is registered before this returns and removed when the task
 /// ends. Cancel the previous task before a repeated setup, or the old observer
@@ -25,14 +24,19 @@ func debouncedNotificationTask(
     interval: Duration,
     action: @escaping @MainActor () async -> Void
 ) -> Task<Void, Never> {
-    let events = AsyncChannel<Void>()
+    // Only the newest signal matters. A separate task per send would stay
+    // suspended if the consumer were cancelled before receiving it.
+    let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let observer = center.addObserver(
         forName: name,
         object: nil,
         queue: .main
-    ) { _ in Task { await events.send(()) } }
+    ) { _ in continuation.yield(()) }
     return Task { @MainActor in
-        defer { center.removeObserver(observer) }
+        defer {
+            center.removeObserver(observer)
+            continuation.finish()
+        }
         for await _ in events.debounce(for: interval) {
             await action()
         }
