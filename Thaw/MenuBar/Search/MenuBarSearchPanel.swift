@@ -100,11 +100,7 @@ final class MenuBarSearchPanel: NSPanel {
             return
         }
         Self.diagLog.debug("Saving editing name for tag: \(tag)")
-        defer {
-            model.editingItemTag = nil
-            model.editingItemWindowID = nil
-            model.editingName = ""
-        }
+        defer { model.finishEditing() }
         let item = if let windowID = model.editingItemWindowID {
             appState?.itemManager.itemCache.managedItems.first(where: { $0.windowID == windowID })
         } else {
@@ -234,6 +230,7 @@ final class MenuBarSearchPanel: NSPanel {
         // Must be set before updating the cache.
         appState.navigationState.isSearchPresented = true
 
+        ItemNameCache.clear()
         let hostingView = MenuBarSearchHostingView(
             appState: appState,
             model: model,
@@ -286,7 +283,7 @@ final class MenuBarSearchPanel: NSPanel {
             guard !Task.isCancelled else { return }
             await appState.itemManager.cacheItemsIfNeeded()
             guard !Task.isCancelled else { return }
-            await appState.imageCache.updateCache()
+            await appState.imageCache.preloadPanelImages()
             appState.imageCache.logCacheStatus("Search panel opened")
         }
     }
@@ -307,14 +304,11 @@ final class MenuBarSearchPanel: NSPanel {
         }
         cacheTask?.cancel()
         cacheTask = nil
-        if !Defaults.bool(forKey: .rememberSearchQuery) {
-            model.searchText = ""
-        }
-        model.editingItemTag = nil
-        MenuBarItemIconFallback.forgetIconsForExitedApplications()
-        ItemNameCache.clear()
         super.close()
         contentView = nil
+        model.resetForClose(rememberQuery: Defaults.bool(forKey: .rememberSearchQuery))
+        MenuBarItemIconFallback.forgetIconsForExitedApplications()
+        ItemNameCache.clear()
         mouseDownMonitor.stop()
         keyDownMonitor.stop()
         appState?.navigationState.isSearchPresented = false
@@ -322,19 +316,12 @@ final class MenuBarSearchPanel: NSPanel {
 
     override func cancelOperation(_: Any?) {
         if model.editingItemTag != nil {
-            cancelEditing()
+            model.finishEditing()
         } else if model.searchText != "", !Defaults.bool(forKey: .rememberSearchQuery) {
             model.searchText = ""
         } else {
             close()
         }
-    }
-
-    @MainActor
-    func cancelEditing() {
-        model.editingItemTag = nil
-        model.editingItemWindowID = nil
-        model.editingName = ""
     }
 
     private func saveFrameForDisplay(_ screen: NSScreen) {
@@ -472,7 +459,7 @@ private struct MenuBarSearchContentView: View {
                 updateDisplayedItems()
                 ensureValidSelection()
             }
-            .onChange(of: itemManager.itemCache, initial: true) {
+            .onChange(of: itemManager.itemCache) {
                 // A new cache can name an item whose source process resolved
                 // late, so the memo must be cleared.
                 ItemNameCache.clear()
@@ -566,7 +553,7 @@ private struct MenuBarSearchContentView: View {
                     }
                 } else {
                     EditDiscardButton {
-                        panel.cancelEditing()
+                        model.finishEditing()
                     }
                     EditConfirmButton {
                         panel.saveEditingName()
@@ -907,9 +894,7 @@ private struct MenuBarSearchItemView: View {
                             panel?.saveEditingName()
                         }
                         .onExitCommand {
-                            model.editingItemTag = nil
-                            model.editingItemWindowID = nil
-                            model.editingName = ""
+                            model.finishEditing()
                         }
                         .onAppear {
                             isEditing = true

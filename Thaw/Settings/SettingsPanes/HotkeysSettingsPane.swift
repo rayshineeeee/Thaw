@@ -98,6 +98,7 @@ struct HotkeysSettingsPane: View {
 /// hotkey fires. Items with a saved binding whose owning app is not currently
 /// running are still listed, marked unavailable, so the binding can be cleared.
 private struct MenuBarItemHotkeyList: View {
+    @Environment(AppState.self) private var appState: AppState
     let menuBarManager: MenuBarManager
     let itemManager: MenuBarItemManager
     let imageCache: MenuBarItemImageCache
@@ -158,17 +159,23 @@ private struct MenuBarItemHotkeyList: View {
             imageCache.setItemHotkeyListExpanded(false)
         }
         .task(id: isExpanded) {
-            // Item images for the hidden and always-hidden sections are not
-            // captured until something requests them. Prewarm all sections when
-            // the list is expanded so off-screen items show their real icon.
             guard isExpanded else { return }
-            await imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
+            await imageCache.preloadPanelImages()
         }
     }
 
     @ViewBuilder
     private func iconView(for row: Row) -> some View {
-        if let image = row.item.flatMap({ imageCache.images[$0.tag]?.nsImage }) {
+        if let item = row.item, MenuBarItemIconFallback.shouldUseAppIcon(
+            for: item,
+            hasCapture: imageCache.images[item.tag] != nil,
+            prefersAppIcon: appState.settings.advanced.alwaysUseAppIconForMenuBarItems
+        ), let icon = MenuBarItemIconFallback.appIcon(for: item) {
+            Image(nsImage: icon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(height: 18)
+        } else if let image = row.item.flatMap({ imageCache.images[$0.tag]?.nsImage }) {
             // Render at the captured size (the nsImage already carries the
             // item's scaled point size), matching the Layout pane rather than
             // forcing a square that distorts wide items like Clock or Outlook.

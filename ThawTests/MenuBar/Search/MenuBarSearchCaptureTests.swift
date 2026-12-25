@@ -7,6 +7,7 @@
 
 import Combine
 import Foundation
+import SwiftUI
 import Testing
 @testable import Thaw
 
@@ -60,5 +61,42 @@ struct MenuBarSearchCaptureTests {
         pipeline.screen.send(2)
         try await pipeline.settle()
         #expect(pipeline.captured == [1, 2])
+    }
+}
+
+@MainActor
+@Suite("Menu bar search lifecycle")
+struct MenuBarSearchLifecycleTests {
+    @Test("Closing releases the rows and unfinished edits, keeping only the requested query", arguments: [true, false])
+    func close(rememberQuery: Bool) {
+        weak var retained: MenuBarSearchModel?
+        do {
+            let model = MenuBarSearchModel()
+            retained = model
+            let tag = MenuBarItemTag(namespace: .controlCenter, title: "Clock")
+            let id = MenuBarSearchModel.ItemID.item(tag, windowID: 42)
+            model.searchText = "clock"
+            model.selection = id
+            model.editingItemTag = tag
+            model.editingItemWindowID = 42
+            model.editingName = "Draft"
+            model.displayedItems = [
+                .item(id: id) {
+                    model.selection = id
+                } content: {
+                    EmptyView()
+                },
+            ]
+
+            model.resetForClose(rememberQuery: rememberQuery)
+
+            #expect(model.displayedItems.isEmpty)
+            #expect(model.selection == nil)
+            #expect(model.editingItemTag == nil)
+            #expect(model.editingItemWindowID == nil)
+            #expect(model.editingName.isEmpty)
+            #expect(model.searchText == (rememberQuery ? "clock" : ""))
+        }
+        #expect(retained == nil)
     }
 }

@@ -42,6 +42,22 @@ final class MenuBarSearchModel {
         configureCancellables(with: panel)
     }
 
+    func finishEditing() {
+        editingItemTag = nil
+        editingItemWindowID = nil
+        editingName = ""
+    }
+
+    func resetForClose(rememberQuery: Bool) {
+        // Rows and their actions retain the model and the panel's view hierarchy.
+        displayedItems.removeAll()
+        selection = nil
+        finishEditing()
+        if !rememberQuery {
+            searchText = ""
+        }
+    }
+
     private func configureCancellables(with panel: MenuBarSearchPanel) {
         var c = Set<AnyCancellable>()
 

@@ -111,14 +111,8 @@ struct LayoutBarsSection: View {
                 return
             }
 
-            // Only the image cache needs Screen Recording; the item cache, and
-            // therefore the overlay's own resolution, does not. Bailing out on
-            // the permission left the spinner up forever.
-            let hasScreenRecording = ScreenCapture.cachedCheckPermissions()
-
-            diagLog.debug("Preloading menu bar layout caches (hasItems=\(self.hasItems), screenRecording=\(hasScreenRecording))")
-
-            async let preloadCaches: Void = preloadLayoutCaches(includingImages: hasScreenRecording)
+            // Item discovery is independent of the optional recording permission.
+            async let preloadCaches: Void = itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
 
             try? await Task.sleep(for: .seconds(3))
 
@@ -129,6 +123,15 @@ struct LayoutBarsSection: View {
 
             await preloadCaches
         }
+        .task(id: previewPreference) {
+            guard previewPreference != nil else { return }
+            await appState.imageCache.preloadPanelImages()
+        }
+    }
+
+    private var previewPreference: Bool? {
+        guard hasItems, appState.hasPermission(.screenRecording) else { return nil }
+        return appState.settings.advanced.alwaysUseAppIconForMenuBarItems
     }
 
     @ViewBuilder
@@ -153,28 +156,6 @@ struct LayoutBarsSection: View {
                 LayoutBar(section: name)
             }
         }
-    }
-
-    private func preloadLayoutCaches(includingImages: Bool) async {
-        await itemManager.cacheItemsRegardless(options: .init(skipRecentMoveCheck: true))
-        guard !Task.isCancelled else {
-            return
-        }
-
-        diagLog.debug("Preload: itemCache after cacheItemsRegardless: managedItems=\(self.itemManager.itemCache.managedItems.count), visible=\(itemManager.itemCache[.visible].count), hidden=\(itemManager.itemCache[.hidden].count), alwaysHidden=\(itemManager.itemCache[.alwaysHidden].count)")
-
-        guard includingImages else {
-            // Without Screen Recording the bars draw app icons instead, so
-            // there is nothing to capture.
-            return
-        }
-
-        await appState.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
-        guard !Task.isCancelled else {
-            return
-        }
-
-        diagLog.debug("Preload: imageCache after update: \(appState.imageCache.images.count) images")
     }
 }
 
