@@ -109,7 +109,10 @@ final nonisolated class Listener: @unchecked Sendable {
 
         let allowed = Set(Bridging.getMenuBarWindowList(option: .itemsOnly))
         let windowIDs = MenuBarCaptureService.validatedWindowIDs(request.windowIDs, allowed: allowed)
-        guard !windowIDs.isEmpty else { return [] }
+        guard !windowIDs.isEmpty else {
+            diagLog.debug("captureFrames: no matching menu windows for \(request.windowIDs.count) requests")
+            return []
+        }
 
         var storage = [CGWindowID: CGRect]()
         var orderedIDs = [CGWindowID]()
@@ -124,6 +127,7 @@ final nonisolated class Listener: @unchecked Sendable {
         guard !orderedIDs.isEmpty,
               Bridging.isValidCaptureBounds(boundsUnion, scale: scale)
         else {
+            diagLog.debug("captureFrames: invalid group bounds for \(orderedIDs.count) windows")
             return []
         }
 
@@ -146,14 +150,9 @@ final nonisolated class Listener: @unchecked Sendable {
             return []
         }
 
-        if let encoded = MenuBarCaptureService.encodeBGRA(composite),
-           MenuBarCaptureService.isFullyTransparentBGRA(
-               pixels: encoded.pixels,
-               width: composite.width,
-               height: composite.height,
-               bytesPerRow: encoded.bytesPerRow
-           )
-        {
+        let strip = MenuBarCaptureService.encodeBGRA(composite)
+        if strip?.isTransparent == true {
+            diagLog.debug("captureFrames: transparent group of \(orderedIDs.count) windows")
             return []
         }
 
@@ -167,24 +166,29 @@ final nonisolated class Listener: @unchecked Sendable {
                 width: bounds.width * scale,
                 height: bounds.height * scale
             )
-            guard let cropped = composite.cropping(to: cropRect),
-                  let encoded = MenuBarCaptureService.encodeBGRA(cropped)
-            else {
-                continue
-            }
+            // An oversized strip can exceed the per-icon byte limit. The
+            // individual crops are still usable, as are fractional crops.
+            guard let encoded = strip?.cropped(to: cropRect)
+                ?? composite.cropping(to: cropRect).flatMap(MenuBarCaptureService.encodeBGRA)
+            else { continue }
             batchBytes += encoded.pixels.count
             guard batchBytes <= 16 * 1024 * 1024 else { break }
             frames.append(
                 MenuBarCaptureService.Frame(
                     windowID: windowID,
-                    width: cropped.width,
-                    height: cropped.height,
+                    width: encoded.width,
+                    height: encoded.height,
                     bytesPerRow: encoded.bytesPerRow,
                     scale: request.expectedScale,
                     pixels: encoded.pixels
                 )
             )
         }
+        if strip == nil, frames.allSatisfy(\.isTransparent) {
+            diagLog.debug("captureFrames: no visible frames in oversized or unencoded group")
+            return []
+        }
+        diagLog.debug("captureFrames: returned \(frames.count) of \(orderedIDs.count) frames")
         return frames
     }
 

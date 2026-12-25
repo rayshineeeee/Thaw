@@ -17,6 +17,18 @@ struct MenuBarCaptureServiceTests {
         #expect(MenuBarCaptureService.name == "com.stonerl.Thaw.MenuBarCaptureService")
     }
 
+    @Test("Excessive row strides are rejected before calculating frame size")
+    func excessiveStride() {
+        #expect(
+            !MenuBarCaptureService.isValidBGRAFrame(
+                width: 1,
+                height: 2,
+                bytesPerRow: .max,
+                pixelCount: .max
+            )
+        )
+    }
+
     @Test("A capture batch request survives a round trip")
     func captureBatchRequestRoundTrip() throws {
         let original = MenuBarCaptureService.Request.captureBatch(
@@ -134,6 +146,62 @@ struct MenuBarCaptureServiceTests {
         #expect(!MenuBarCaptureService.shouldRecycle(captureCount: 1_799, budget: 1_800))
         #expect(MenuBarCaptureService.shouldRecycle(captureCount: 1_800, budget: 1_800))
         #expect(MenuBarCaptureService.shouldRecycle(captureCount: 1_801, budget: 1_800))
+    }
+
+    @Test("BGRA allocation includes alignment and stops at the frame budget")
+    func encodingBudget() {
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 0, height: 1) == nil)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 1, height: 0) == nil)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: .max, height: 1) == nil)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 1, height: .max) == nil)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 49, height: 66) == 224)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 1024, height: 1024) == 4096)
+        #expect(MenuBarCaptureService.encodedRowBytes(width: 1025, height: 1024) == nil)
+    }
+
+    @Test("Pixel-aligned icon rows match individual crops and omit their neighbors from padding")
+    func cropMatchesCoreGraphics() throws {
+        let source = try makeCanvas(width: 113, height: 11) { context in
+            context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 113, height: 11))
+            context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+            context.fill(CGRect(x: 5, y: 8, width: 21, height: 2))
+            context.clear(CGRect(x: 60, y: 0, width: 7, height: 11))
+        }
+        let strip = try #require(MenuBarCaptureService.encodeBGRA(source))
+        #expect(!strip.isTransparent)
+        for rect in [
+            CGRect(x: 4, y: 1, width: 49, height: 7),
+            CGRect(x: 60, y: 0, width: 7, height: 11),
+            CGRect(x: 112, y: 10, width: 1, height: 1),
+        ] {
+            let crop = try #require(strip.cropped(to: rect))
+            let referenceImage = try #require(source.cropping(to: rect))
+            let reference = try #require(MenuBarCaptureService.encodeBGRA(referenceImage))
+            #expect(crop.width == reference.width)
+            #expect(crop.height == reference.height)
+            #expect(crop.bytesPerRow == reference.bytesPerRow)
+            #expect(crop.pixels == reference.pixels)
+            #expect(crop.isTransparent == (rect.minX == 60))
+            let frame = MenuBarCaptureService.Frame(
+                windowID: 1, width: crop.width, height: crop.height,
+                bytesPerRow: crop.bytesPerRow, scale: 2, pixels: crop.pixels
+            )
+            #expect(frame.isTransparent == crop.isTransparent)
+        }
+    }
+
+    @Test("Fractional, out-of-bounds or invalid crops never try a direct row copy")
+    func invalidRowCopy() throws {
+        let source = try makeOpaqueImage(width: 8, height: 4)
+        let strip = try #require(MenuBarCaptureService.encodeBGRA(source))
+        #expect(strip.cropped(to: CGRect(x: 0.5, y: 0, width: 5, height: 1)) == nil)
+        #expect(strip.cropped(to: CGRect(x: 7, y: 1, width: 2, height: 1)) == nil)
+        #expect(strip.cropped(to: CGRect(x: -1, y: 0, width: 2, height: 2)) == nil)
+        #expect(strip.cropped(to: .null) == nil)
+        #expect(strip.cropped(to: .zero) == nil)
+        let truncated = MenuBarCaptureService.EncodedImage(width: 8, height: 4, bytesPerRow: 32, pixels: Data(count: 1))
+        #expect(truncated.cropped(to: CGRect(x: 0, y: 0, width: 8, height: 4)) == nil)
     }
 
     @Test("BGRA encode and decode round-trips pixels")

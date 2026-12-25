@@ -48,6 +48,10 @@ nonisolated extension MenuBarCaptureService {
         var bytesPerRow: Int
         var scale: Double
         var pixels: Data
+
+        var isTransparent: Bool {
+            isFullyTransparentBGRA(pixels: pixels, width: width, height: height, bytesPerRow: bytesPerRow)
+        }
     }
 
     struct CaptureBatchResponse: Codable, Equatable {
@@ -102,10 +106,8 @@ nonisolated extension MenuBarCaptureService {
         guard width <= Bridging.maximumCaptureDimension,
               height <= Bridging.maximumCaptureDimension
         else { return false }
-        guard bytesPerRow >= width * 4 else { return false }
-        let expected = bytesPerRow * height
-        guard pixelCount >= expected, expected <= maxBytesPerFrame else { return false }
-        return true
+        guard bytesPerRow >= width * 4, bytesPerRow <= maxBytesPerFrame / height else { return false }
+        return pixelCount >= bytesPerRow * height
     }
 
     static func shouldRecycle(
@@ -125,26 +127,76 @@ nonisolated extension MenuBarCaptureService {
         return batch
     }
 
-    static func encodeBGRA(_ image: CGImage) -> (pixels: Data, bytesPerRow: Int)? {
+    /// Match the bitmap context's 32-byte row alignment. Enforce the frame
+    /// budget before allocating a bitmap, including padding on narrow rows.
+    static func encodedRowBytes(width: Int, height: Int) -> Int? {
+        let dimensions = 1 ... Bridging.maximumCaptureDimension
+        guard dimensions.contains(width), dimensions.contains(height) else { return nil }
+        let stride = (width * 4 + 31) & ~31
+        return stride <= maxBytesPerFrame / height ? stride : nil
+    }
+
+    struct EncodedImage {
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let pixels: Data
+
+        var isTransparent: Bool {
+            isFullyTransparentBGRA(pixels: pixels, width: width, height: height, bytesPerRow: bytesPerRow)
+        }
+
+        /// Copy only the icon's pixels. Never share the rest of the strip or
+        /// send neighboring pixels as row padding. Core Graphics still handles
+        /// fractional and clipped crops, using its own rounding rules.
+        func cropped(to rect: CGRect) -> EncodedImage? {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            guard rect.size.width > 0, rect.size.height > 0, bounds.contains(rect), rect == rect.integral else { return nil }
+
+            // Validate the source buffer before addressing it by row.
+            guard isValidBGRAFrame(width: width, height: height, bytesPerRow: bytesPerRow, pixelCount: pixels.count) else { return nil }
+
+            let w = Int(rect.width)
+            let h = Int(rect.height)
+            guard let stride = encodedRowBytes(width: w, height: h) else { return nil }
+            let offset = Int(rect.minY) * bytesPerRow + Int(rect.minX) * 4
+            var crop = Data(count: stride * h)
+            let copied = pixels.withUnsafeBytes { source in
+                crop.withUnsafeMutableBytes { destination in
+                    guard let src = source.baseAddress, let dst = destination.baseAddress else { return false }
+                    for row in 0 ..< h {
+                        let start = src.advanced(by: offset + row * bytesPerRow)
+                        dst.advanced(by: row * stride).copyMemory(from: start, byteCount: w * 4)
+                    }
+                    return true
+                }
+            }
+            guard copied else { return nil }
+            return EncodedImage(width: w, height: h, bytesPerRow: stride, pixels: crop)
+        }
+    }
+
+    static func encodeBGRA(_ image: CGImage) -> EncodedImage? {
         let width = image.width
         let height = image.height
-        guard width > 0, height > 0 else { return nil }
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bgraBitmapInfo
-        ), let dataPtr = context.data else {
-            return nil
+        guard let stride = encodedRowBytes(width: width, height: height) else { return nil }
+
+        // Draw into the payload. The context must not outlive the buffer.
+        var pixels = Data(count: stride * height)
+        let rendered = pixels.withUnsafeMutableBytes { buffer in
+            guard let data = buffer.baseAddress, let context = CGContext(
+                data: data,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: stride,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bgraBitmapInfo
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let stride = context.bytesPerRow
-        let count = stride * height
-        guard count > 0, count <= maxBytesPerFrame else { return nil }
-        return (Data(bytes: dataPtr, count: count), stride)
+        return rendered ? EncodedImage(width: width, height: height, bytesPerRow: stride, pixels: pixels) : nil
     }
 
     static func makeImage(from frame: Frame) -> CGImage? {
