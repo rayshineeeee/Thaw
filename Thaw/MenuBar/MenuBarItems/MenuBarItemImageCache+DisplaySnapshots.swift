@@ -11,42 +11,56 @@ import Cocoa
 extension MenuBarItemImageCache {
     // MARK: Per-Display Snapshots
 
-    /// Force-recaptures a section for a specific display, including off-screen
-    /// (hidden / always-hidden) items via SkyLight.
-    ///
-    /// For the Thaw Bar opening on another screen: updateCacheWithoutChecks
-    /// skips off-screen items, and waiting for live refresh flashes the wrong tint.
-    @MainActor
+    /// The live loop already supplies every section for the full editor,
+    /// expanded hotkeys and search. Other panels need one snapshot on open.
+    func preloadPanelImages() async {
+        guard let appState else { return }
+        let interval = appState.settings.advanced.iconRefreshInterval
+        guard makeNavigationStateSnapshot().needsPanelSnapshot(interval: interval) else { return }
+        await recaptureSections(MenuBarSection.Name.allCases, preferredDisplayID: preferredCaptureDisplayID(appState: appState))
+    }
+
+    /// Opening the Thaw Bar on a different display needs the new tint promptly.
     func recaptureSection(
         _ section: MenuBarSection.Name,
         preferredDisplayID: CGDirectDisplayID
     ) async {
-        guard let appState else { return }
-        guard let resolvedScreen = Self.resolveScreen(preferredDisplayID: preferredDisplayID) else {
-            return
-        }
-        let screen = resolvedScreen.screen
-        let scale = screen.backingScaleFactor
-        let items = appState.itemManager.itemCache.managedItems(for: section)
-            .filter { !$0.isControlItem }
-        guard !items.isEmpty else { return }
+        await recaptureSections([section], preferredDisplayID: preferredDisplayID)
+    }
 
-        MenuBarItemImageCache.diagLog.notice(
-            "recaptureSection: section=\(section.logString) displayID=\(screen.displayID) items=\(items.count)"
-        )
+    private func recaptureSections(
+        _ sections: [MenuBarSection.Name],
+        preferredDisplayID: CGDirectDisplayID?
+    ) async {
+        guard let appState, appState.hasPermission(.screenRecording), !Task.isCancelled, let screen = Self.resolveScreen(preferredDisplayID: preferredDisplayID)?.screen, !SpaceInfo.isFullscreen(Bridging.getCurrentSpaceID(for: screen.displayID))
+        else { return }
 
         await withCapturePermit {
-            if section == .visible {
-                await refreshImages(of: items, scale: scale, viaSCK: true)
-                lastSCKRefreshAt = ContinuousClock.now
-            } else {
-                // Shares the live-refresh cadence so opens can't bypass the SkyLight throttle (#759).
-                await awaitOffscreenRefreshSlot(for: section)
-                await refreshImages(of: items, scale: scale, viaSCK: false)
+            guard appState.hasPermission(.screenRecording) else { return }
+            let prefersAppIcon = appState.settings.advanced.alwaysUseAppIconForMenuBarItems
+            var capturedTags = [MenuBarItemTag]()
+            for section in sections {
+                guard !Task.isCancelled else { return }
+                let items = appState.itemManager.itemCache.managedItems(for: section).filter {
+                    !$0.isControlItem && (!prefersAppIcon || MenuBarItemIconFallback.appIcon(for: $0) == nil)
+                }
+                guard !items.isEmpty else { continue }
+                if section != .visible {
+                    // Share the live cadence so opens cannot bypass the SkyLight throttle (#759).
+                    await awaitOffscreenRefreshSlot(for: section)
+                    guard !Task.isCancelled else { return }
+                }
+                let captured = await refreshImages(
+                    of: items,
+                    scale: screen.backingScaleFactor,
+                    viaSCK: section == .visible
+                )
+                if section == .visible { lastSCKRefreshAt = .now }
+                capturedTags.append(contentsOf: captured)
             }
+            guard !Task.isCancelled, !capturedTags.isEmpty else { return }
+            storeImages(for: screen.displayID, capturedTags: capturedTags)
         }
-        guard !Task.isCancelled else { return }
-        storeImages(for: screen.displayID, capturedTags: items.map(\.tag))
     }
 
     /// Waits for, then claims, the live-refresh offscreen slot for section.
@@ -67,6 +81,7 @@ extension MenuBarItemImageCache {
         if let lastCaptureAt, now - lastCaptureAt < interval {
             try? await Task.sleep(for: interval - (now - lastCaptureAt))
         }
+        guard !Task.isCancelled else { return }
         let claimedAt = ContinuousClock.now
         switch section {
         case .hidden:
@@ -93,40 +108,37 @@ extension MenuBarItemImageCache {
         guard !sectionItems.isEmpty else { return false }
 
         if let stored = imagesByDisplay[displayID], !stored.isEmpty {
-            var applied = 0
             var missingTags = [MenuBarItemTag]()
             for item in sectionItems {
                 if let image = Self.image(for: item.tag, in: stored) {
                     images[item.tag] = image
                     updateAccessOrder(for: item.tag)
-                    applied += 1
                 } else {
                     missingTags.append(item.tag)
                 }
             }
-            // Drop unrestored tags so previous-display bitmaps cannot linger
-            // beside a partial warm restore.
-            for tag in missingTags {
-                images.removeValue(forKey: tag)
-                accessOrder.remove(tag)
-            }
+            let applied = sectionItems.count - missingTags.count
             if applied > 0 {
+                // Missing items can still resolve to an older window's image.
+                // Prune aliases for the whole section, including those misses.
+                discardImages(for: missingTags)
+                pruneAfterInsertion(of: sectionItems.lazy.map(\.tag))
                 lastCaptureDisplayID = displayID
                 MenuBarItemImageCache.diagLog.notice(
                     "prepareImagesForDisplay: restored \(applied)/\(sectionItems.count) icons for display \(displayID)"
                 )
                 return !missingTags.isEmpty
             }
+        } else if lastCaptureDisplayID == displayID {
+            return !sectionHasCachedImages(section)
         }
 
-        if lastCaptureDisplayID != displayID {
-            MenuBarItemImageCache.diagLog.notice(
-                "prepareImagesForDisplay: no warm cache for display \(displayID); clearing section \(section.logString) to avoid wrong tint"
-            )
-            clearImages(for: section)
-            return true
-        }
-        return !sectionHasCachedImages(section)
+        MenuBarItemImageCache.diagLog.notice(
+            "prepareImagesForDisplay: no warm cache for display \(displayID); clearing section \(section.logString) to avoid wrong tint"
+        )
+        discardSupersededImages(for: sectionItems.lazy.map(\.tag))
+        clearImages(for: section)
+        return true
     }
 
     /// Snapshots the tags a capture just produced for displayID.

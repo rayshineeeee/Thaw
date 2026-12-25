@@ -40,6 +40,7 @@ extension MenuBarItemImageCache {
         sections: [MenuBarSection.Name],
         preferredDisplayID: CGDirectDisplayID? = nil
     ) async {
+        guard !sections.isEmpty else { return }
         await withCapturePermit {
             await performCacheUpdateWithoutChecks(
                 sections: sections,
@@ -56,7 +57,14 @@ extension MenuBarItemImageCache {
         } catch {
             return
         }
-        await operation()
+        if !Task.isCancelled {
+            await operation()
+        }
+        // A one-shot snapshot with refresh off has no loop to stop later.
+        // Recycle under the permit so the next batch cannot race shutdown.
+        if appState != nil, liveRefreshTask == nil {
+            await MenuBarCaptureService.Connection.shared.recycle()
+        }
         await captureSemaphore.signal()
     }
 
@@ -130,26 +138,14 @@ extension MenuBarItemImageCache {
             return
         }
 
-        let allValidTags = Set(
-            appState.itemManager.itemCache.managedItems.map(\.tag)
-        )
         let displayID = screen.displayID
 
-        await MainActor.run { [newImages, allValidTags, displayID] in
+        await MainActor.run { [newImages, displayID] in
             let beforeCount = images.count
 
             // Keep images of recently failed tags; their window may have briefly
             // vanished, and dropping them shows empty icons.
             let recentlyFailedTags = failedCapturesLock.withLock { Set($0.keys) }
-
-            // matchesIgnoringWindowID keeps disk-loaded entries, which have no windowID.
-            images = images.filter { key, _ in
-                if key.isSystemItem {
-                    return allValidTags.contains(key) || recentlyFailedTags.contains(key)
-                }
-                return containsTagMatchingIgnoringWindowID(allValidTags, target: key) ||
-                    containsTagMatchingIgnoringWindowID(recentlyFailedTags, target: key)
-            }
 
             _ = validateAndCleanupInvalidEntries(preserving: recentlyFailedTags)
 
@@ -157,41 +153,8 @@ extension MenuBarItemImageCache {
                 updateAccessOrder(for: tag)
             }
 
-            // A monitor reconnect gives items new windowIDs; drop the old duplicates.
-            let newKeysSet = Set(newImages.keys)
-            let staleKeys = images.keys.filter { oldKey in
-                guard !oldKey.isSystemItem, !newKeysSet.contains(oldKey) else {
-                    return false
-                }
-                return containsTagMatchingIgnoringWindowID(newKeysSet, target: oldKey)
-            }
-            for tag in staleKeys {
-                images.removeValue(forKey: tag)
-                accessOrder.remove(tag)
-            }
-
             images.merge(newImages) { _, new in new }
-
-            // Never evict live items, or transient churn (e.g. hotplug) thrashes them.
-            if images.count > Self.maxCacheSize {
-                let protectedTags = allValidTags
-                let excessCount = images.count - Self.maxCacheSize
-                let tagsToRemove = leastRecentlyUsedTags(
-                    count: excessCount,
-                    excluding: protectedTags
-                )
-
-                for tag in tagsToRemove {
-                    images.removeValue(forKey: tag)
-                    accessOrder.remove(tag)
-                }
-
-                if !tagsToRemove.isEmpty {
-                    MenuBarItemImageCache.diagLog.info(
-                        "LRU cache eviction: removed \(tagsToRemove.count) least recently used images (\(protectedTags.count) protected)"
-                    )
-                }
-            }
+            pruneAfterInsertion(of: newImages.keys)
 
             accessOrder = OrderedSet(accessOrder.lazy.filter { self.images[$0] != nil })
 
@@ -248,9 +211,7 @@ extension MenuBarItemImageCache {
         }
 
         if !allowBackgroundCapture {
-            let hasVisibleConsumer = hasVisibleCaptureConsumer(nav: navSnapshot)
-
-            guard hasVisibleConsumer else {
+            guard navSnapshot.hasVisibleConsumer else {
                 // Normal when nothing visible needs icons.
                 return
             }
@@ -296,13 +257,9 @@ extension MenuBarItemImageCache {
             }
         }
 
-        var sectionsNeedingDisplay = [MenuBarSection.Name]()
-
-        if navSnapshot.isSettingsPresented || navSnapshot.isSearchPresented {
-            sectionsNeedingDisplay = MenuBarSection.Name.allCases
-        } else if navSnapshot.isIceBarPresented, let section = appState.menuBarManager.iceBarPanelIfCreated?.currentSection {
-            sectionsNeedingDisplay.append(section)
-        }
+        let sectionsNeedingDisplay = navSnapshot.consumerSections(
+            iceBarSection: appState.menuBarManager.iceBarPanelIfCreated?.currentSection
+        )
 
         await updateCache(
             sections: sectionsNeedingDisplay,
@@ -316,11 +273,7 @@ extension MenuBarItemImageCache {
         guard let appState else {
             return
         }
-        let tags = Set(appState.itemManager.itemCache[section].map(\.tag))
-        images = images.filter { !tags.contains($0.key) }
-        for tag in tags {
-            accessOrder.remove(tag)
-        }
+        discardImages(for: appState.itemManager.itemCache[section].map(\.tag))
         if images.isEmpty {
             lastCaptureDisplayID = nil
         }
@@ -340,8 +293,7 @@ extension MenuBarItemImageCache {
         guard !items.isEmpty else {
             return false
         }
-        let keys = Set(images.keys)
-        for item in items where keys.contains(item.tag) {
+        for item in items where images[item.tag] != nil {
             return false
         }
         MenuBarItemImageCache.diagLog.debug("cacheFailed(\(section.logString)): no cached images found for \(items.count) items in section (total cached images: \(images.count))")

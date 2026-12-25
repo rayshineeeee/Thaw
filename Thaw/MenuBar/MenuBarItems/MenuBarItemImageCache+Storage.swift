@@ -91,6 +91,51 @@ extension MenuBarItemImageCache {
         accessOrder.count
     }
 
+    /// A relaunched app can replace its window while only the live capture
+    /// loop is running. No full cache rebuild is guaranteed to follow.
+    func pruneAfterInsertion(of capturedTags: some Sequence<MenuBarItemTag>) {
+        discardSupersededImages(for: capturedTags)
+        enforceCacheLimit()
+    }
+
+    /// A display change also invalidates images found by the old window ID.
+    func discardSupersededImages(for currentTags: some Sequence<MenuBarItemTag>) {
+        let fresh = Set(currentTags)
+        let superseded = images.keys.filter { oldKey in
+            !oldKey.isSystemItem && !fresh.contains(oldKey)
+                && containsTagMatchingIgnoringWindowID(fresh, target: oldKey)
+        }
+        if !superseded.isEmpty {
+            // A partial refresh must not evict a still-live sibling in another section.
+            let liveTags = Set(appState?.itemManager.itemCache.managedItems.map(\.tag) ?? [])
+            discardImages(for: superseded.filter { !liveTags.contains($0) })
+        }
+    }
+
+    /// Keep every live item even on a menu bar larger than the cache limit.
+    private func enforceCacheLimit() {
+        guard images.count > Self.maxCacheSize else { return }
+        let protectedTags = Set(appState?.itemManager.itemCache.managedItems.map(\.tag) ?? [])
+        let victims = leastRecentlyUsedTags(
+            count: images.count - Self.maxCacheSize,
+            excluding: protectedTags
+        )
+        discardImages(for: victims)
+    }
+
+    func discardImages(for tags: [MenuBarItemTag]) {
+        guard !tags.isEmpty else { return }
+        for tag in tags {
+            images.removeValue(forKey: tag)
+            accessOrder.remove(tag)
+            trimmedImages.removeValue(forKey: tag)
+            attentionDetector.reset(tag)
+        }
+        if !tagsSeekingAttention.isDisjoint(with: tags) {
+            tagsSeekingAttention.subtract(tags)
+        }
+    }
+
     /// Removes entries with invalid window IDs, except tags in preserving.
     /// Returns the number removed.
     @MainActor
@@ -99,7 +144,6 @@ extension MenuBarItemImageCache {
     ) -> Int {
         guard let appState else { return 0 }
 
-        var removedCount = 0
         let allValidTags = Set(
             appState.itemManager.itemCache.managedItems.map(\.tag)
         )
@@ -119,19 +163,14 @@ extension MenuBarItemImageCache {
             return !isValid && !isPreserved
         }
 
-        for invalidTag in invalidTags {
-            images.removeValue(forKey: invalidTag)
-            accessOrder.remove(invalidTag)
-            removedCount += 1
-        }
-
-        if removedCount > 0 {
+        discardImages(for: invalidTags)
+        if !invalidTags.isEmpty {
             MenuBarItemImageCache.diagLog.info(
-                "Cache cleanup: removed \(removedCount) invalid entries with missing window information"
+                "Cache cleanup: removed \(invalidTags.count) invalid entries with missing window information"
             )
         }
 
-        return removedCount
+        return invalidTags.count
     }
 
     /// Manually cleans up invalid entries.
@@ -177,6 +216,9 @@ extension MenuBarItemImageCache {
     func clearAll() {
         images.removeAll()
         accessOrder.removeAll()
+        trimmedImages.removeAll()
+        attentionDetector = MenuBarItemAttentionDetector()
+        tagsSeekingAttention.removeAll()
         imagesByDisplay.removeAll()
         lastCaptureDisplayID = nil
         failedCapturesLock.withLock { $0.removeAll() }
@@ -185,15 +227,14 @@ extension MenuBarItemImageCache {
     // MARK: Memory Pressure
 
     func handleMemoryPressure() {
+        // A trimmed search result retains its source even after the icon is evicted.
+        trimmedImages.removeAll()
         if !images.isEmpty {
             let targetSize = images.count / 2
             let removeCount = images.count - targetSize
             let tagsToRemove = leastRecentlyUsedTags(count: removeCount)
 
-            for tag in tagsToRemove {
-                images.removeValue(forKey: tag)
-                accessOrder.remove(tag)
-            }
+            discardImages(for: tagsToRemove)
             MenuBarItemImageCache.diagLog.info(
                 "Memory pressure: Cleared \(tagsToRemove.count) items from cache"
             )
@@ -205,16 +246,8 @@ extension MenuBarItemImageCache {
         for displayID in imagesByDisplay.keys where displayID != standing {
             imagesByDisplay.removeValue(forKey: displayID)
         }
-        if let standing, var standingImages = imagesByDisplay[standing] {
-            standingImages = standingImages.filter { images[$0.key] != nil }
-            if standingImages.count > images.count {
-                let excess = standingImages.count - images.count
-                let dropKeys = Array(standingImages.keys.prefix(excess))
-                for key in dropKeys {
-                    standingImages.removeValue(forKey: key)
-                }
-            }
-            imagesByDisplay[standing] = standingImages
+        if let standing, let standingImages = imagesByDisplay[standing] {
+            imagesByDisplay[standing] = standingImages.filter { images[$0.key] != nil }
         }
     }
 
@@ -323,10 +356,11 @@ extension MenuBarItemImageCache {
                     let imagesToLoad = loadedImages
                     let loadedCount = loadedImages.count
                     await MainActor.run {
-                        for (tag, image) in imagesToLoad {
+                        for (tag, image) in imagesToLoad where Self.image(for: tag, in: self.images) == nil {
                             self.images[tag] = image
                             self.updateAccessOrder(for: tag)
                         }
+                        self.enforceCacheLimit()
                         MenuBarItemImageCache.diagLog.debug("Loaded \(loadedCount) images from disk cache (\(Int(cacheAge))s old)")
                     }
                 }

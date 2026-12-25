@@ -75,6 +75,151 @@ struct MenuBarItemImageCacheObservationTests {
 
     @Test
     @MainActor
+    func coldDisplayClearsRelaunchedWindowWithoutDiscardingTheSourceSnapshot() throws {
+        let appState = AppState()
+        defer { withExtendedLifetime(appState) {} }
+        let previous = makeTag(title: "Mail", windowID: 1)
+        let current = makeTag(title: "Mail", windowID: 2)
+        appState.itemManager.itemCache[.hidden] = [.fixture(tag: current, windowID: 2)]
+        let captured = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let cache = MenuBarItemImageCache(images: [previous: captured])
+        cache.appState = appState
+        cache.imagesByDisplay[1] = cache.images
+        cache.lastCaptureDisplayID = 1
+        #expect(cache.trimmedImage(for: current) != nil)
+
+        #expect(cache.prepareImagesForDisplay(2, section: .hidden))
+        #expect(cache.image(for: current) == nil)
+        #expect(cache.lruEntryCount == 0)
+        #expect(cache.trimmedImages.isEmpty)
+        #expect(cache.lastCaptureDisplayID == nil)
+
+        #expect(!cache.prepareImagesForDisplay(1, section: .hidden))
+        #expect(cache.images[current]?.cgImage === captured.cgImage)
+    }
+
+    @Test
+    @MainActor
+    func partialDisplayRestoreDropsStaleAliasesAndKeepsLiveSiblings() throws {
+        let appState = AppState()
+        defer { withExtendedLifetime(appState) {} }
+        let oldMail = makeTag(title: "Mail", windowID: 1)
+        let currentMail = makeTag(title: "Mail", windowID: 2)
+        let clock = makeTag(title: "Clock", windowID: 3)
+        let sibling = makeTag(title: "Clock", windowID: 4)
+        appState.itemManager.itemCache[.hidden] = [
+            .fixture(tag: currentMail, windowID: 2),
+            .fixture(tag: clock, windowID: 3),
+        ]
+        appState.itemManager.itemCache[.visible] = [.fixture(tag: sibling, windowID: 4)]
+        let previous = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let restored = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let cache = MenuBarItemImageCache(images: [oldMail: previous, sibling: previous])
+        cache.appState = appState
+        cache.lastCaptureDisplayID = 1
+        cache.imagesByDisplay[2] = [clock: restored]
+
+        #expect(cache.prepareImagesForDisplay(2, section: .hidden))
+        #expect(cache.image(for: currentMail) == nil)
+        #expect(cache.images[clock]?.cgImage === restored.cgImage)
+        #expect(cache.images[sibling]?.cgImage === previous.cgImage)
+        #expect(cache.lruEntryCount == 2)
+        #expect(cache.lastCaptureDisplayID == 2)
+    }
+
+    @Test
+    @MainActor
+    func liveRefreshReplacesRelaunchedWindowsWithoutAFullRebuild() throws {
+        let cache = MenuBarItemImageCache()
+        let captured = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let sibling = MenuBarItemTag(namespace: .string("com.example.search-test"), title: "Stable", windowID: 999, instanceIndex: 1)
+        let first = makeTag(title: "Stable", windowID: 1)
+        cache.applyRefreshedImages([first: captured, sibling: captured])
+        #expect(cache.trimmedImage(for: first) != nil)
+
+        for windowID in 2 ... 500 {
+            cache.applyRefreshedImages([makeTag(title: "Stable", windowID: CGWindowID(windowID)): captured])
+        }
+
+        let last = makeTag(title: "Stable", windowID: 500)
+        #expect(Set(cache.images.keys) == [last, sibling])
+        #expect(cache.lruEntryCount == 2)
+        #expect(cache.trimmedImages.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func simultaneousFreshWindowsSurviveUntilTheirSectionIsCleared() throws {
+        let first = makeTag(title: "Shared", windowID: 1)
+        let second = makeTag(title: "Shared", windowID: 2)
+        let captured = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let cache = MenuBarItemImageCache()
+        cache.applyRefreshedImages([first: captured, second: captured])
+        #expect(Set(cache.images.keys) == [first, second])
+        #expect(cache.trimmedImage(for: first) != nil)
+        #expect(cache.trimmedImage(for: second) != nil)
+
+        cache.discardImages(for: [first])
+        #expect(Set(cache.images.keys) == [second])
+        #expect(Set(cache.trimmedImages.keys) == [second])
+        #expect(cache.lruEntryCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func liveRefreshBoundsUnrelatedDepartedItemsAndKeepsRecentImages() throws {
+        let cache = MenuBarItemImageCache()
+        let captured = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        for index in 1 ... MenuBarItemImageCache.maxCacheSize {
+            cache.applyRefreshedImages([makeTag(title: "Item \(index)", windowID: CGWindowID(index)): captured])
+        }
+        let recent = makeTag(title: "Item 1", windowID: 1)
+        #expect(cache.image(for: recent) != nil)
+        let newest = makeTag(title: "New", windowID: 999)
+        cache.applyRefreshedImages([newest: captured])
+        #expect(cache.cacheSize == MenuBarItemImageCache.maxCacheSize)
+        #expect(cache.lruEntryCount == cache.cacheSize)
+        #expect(cache.images[recent] != nil)
+        #expect(cache.images[newest] != nil)
+        #expect(cache.images[makeTag(title: "Item 2", windowID: 2)] == nil)
+    }
+
+    @Test
+    @MainActor
+    func pressureAndResetReleaseDerivedImagesAndAttentionHistory() throws {
+        let first = makeTag(title: "First", windowID: 1)
+        let second = makeTag(title: "Second", windowID: 2)
+        let captured = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let cache = MenuBarItemImageCache(images: [first: captured, second: captured])
+        cache.imagesByDisplay = [1: cache.images, 2: cache.images]
+        cache.lastCaptureDisplayID = 1
+        for tag in [first, second] {
+            #expect(cache.trimmedImage(for: tag) != nil)
+            for tick in 0 ..< 6 {
+                cache.attentionDetector.record(fingerprint: tick % 2, for: tag, at: Double(tick))
+            }
+            #expect(cache.attentionDetector.isSeekingAttention(tag, at: 5))
+        }
+        cache.tagsSeekingAttention = [first, second]
+
+        cache.handleMemoryPressure()
+        #expect(cache.trimmedImages.isEmpty)
+        #expect(cache.imagesByDisplay == [1: [second: captured]])
+        #expect(cache.tagsSeekingAttention == [second])
+        #expect(!cache.attentionDetector.isSeekingAttention(first, at: 5))
+        #expect(cache.trimmedImage(for: second) != nil)
+
+        cache.clearAll()
+        #expect(cache.cacheSize == 0)
+        #expect(cache.lruEntryCount == 0)
+        #expect(cache.imagesByDisplay.isEmpty)
+        #expect(cache.trimmedImages.isEmpty)
+        #expect(cache.tagsSeekingAttention.isEmpty)
+        #expect(!cache.attentionDetector.isSeekingAttention(second, at: 5))
+    }
+
+    @Test
+    @MainActor
     func capturePermitSerializesOperations() async {
         let cache = MenuBarItemImageCache()
         let concurrency = OSAllocatedUnfairLock(initialState: (active: 0, maximum: 0))

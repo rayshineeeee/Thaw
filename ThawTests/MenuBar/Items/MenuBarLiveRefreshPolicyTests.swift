@@ -10,6 +10,25 @@ import Testing
 
 @Suite("Menu bar live refresh policy")
 struct MenuBarLiveRefreshPolicyTests {
+    @Test("The live loop needs demand, a nonzero interval and recording permission")
+    func loopGating() {
+        for visible in [true, false] {
+            for attention in [true, false] {
+                func runs(_ interval: Double, permitted: Bool) -> Bool {
+                    MenuBarLiveRefreshPolicy.shouldRun(
+                        interval: interval,
+                        hasPermission: permitted,
+                        hasVisibleConsumer: visible,
+                        hasAttentionDemand: attention
+                    )
+                }
+                #expect(!runs(0, permitted: true))
+                #expect(!runs(1, permitted: false))
+                #expect(runs(1, permitted: true) == (visible || attention))
+            }
+        }
+    }
+
     @Test("Off disables every section")
     func offDisablesAllSections() {
         for section in MenuBarSection.Name.allCases {
@@ -113,6 +132,66 @@ struct MenuBarLiveRefreshPolicyTests {
         }
         #expect(alwaysCaptures == 1)
         #expect(hiddenCaptures == 29)
+    }
+
+    @Test("A slow section cannot trigger an immediate catch-up tick")
+    func loopDeadlineHonorsOverrun() {
+        let start = ContinuousClock.now
+        let end = start + .milliseconds(80)
+        let interval = MenuBarItemImageCache.minIconRefreshInterval
+        let wake = MenuBarLiveRefreshPolicy.nextWake(
+            visible: start, hidden: start, alwaysHidden: nil, deferredHidden: false,
+            target: interval, now: end
+        )
+        #expect(wake == end + .seconds(interval))
+    }
+
+    @Test("An Always Hidden trigger alone does not poll at the visible frame rate")
+    func loneAlwaysHiddenDemandSleepsUntilItsDeadline() {
+        let start = ContinuousClock.now
+        let wake = MenuBarLiveRefreshPolicy.nextWake(
+            visible: nil, hidden: nil, alwaysHidden: start, deferredHidden: false,
+            target: MenuBarItemImageCache.minIconRefreshInterval, now: start + .milliseconds(5)
+        )
+        #expect(wake == start + .seconds(1))
+    }
+
+    @Test("Both offscreen sections refresh at 1 fps without starving Hidden")
+    func coincidentDeadlinesServeBothSections() {
+        let start = ContinuousClock.now
+        var now = start
+        var hidden: ContinuousClock.Instant?
+        var always: ContinuousClock.Instant?
+        var deferred = false
+
+        for tick in 0 ..< 20 {
+            let hiddenDue = MenuBarLiveRefreshPolicy.isDue(lastCaptureAt: hidden, now: now, interval: .seconds(1))
+            let alwaysDue = MenuBarLiveRefreshPolicy.isDue(lastCaptureAt: always, now: now, interval: .seconds(1))
+            let selected = MenuBarLiveRefreshPolicy.nextOffscreenSection(
+                hiddenDue: hiddenDue, alwaysHiddenDue: alwaysDue, deferredHidden: deferred
+            )
+            #expect(selected == (tick.isMultiple(of: 2) ? .alwaysHidden : .hidden))
+            deferred = hiddenDue && selected == .alwaysHidden
+            if selected == .hidden {
+                hidden = now
+            } else {
+                always = now
+            }
+            now = MenuBarLiveRefreshPolicy.nextWake(
+                visible: nil, hidden: hidden, alwaysHidden: always, deferredHidden: deferred,
+                target: 1, now: now + .milliseconds(5)
+            )
+        }
+        #expect(now == start + .seconds(10))
+    }
+
+    @Test("Hidden keeps its deferred turn when the first capture overruns both intervals")
+    func deferredHiddenSurvivesOverrun() {
+        #expect(
+            MenuBarLiveRefreshPolicy.nextOffscreenSection(
+                hiddenDue: true, alwaysHiddenDue: true, deferredHidden: true
+            ) == .hidden
+        )
     }
 
     @Test("A fast capture waits out the remainder of the interval")

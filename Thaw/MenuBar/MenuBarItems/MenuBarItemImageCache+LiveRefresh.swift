@@ -20,6 +20,32 @@ extension MenuBarItemImageCache {
         let settingsNavigationIdentifier: SettingsNavigationIdentifier?
         let isItemHotkeyListExpanded: Bool
         let prefersAppIcon: Bool
+
+        var needsAllSections: Bool {
+            guard !prefersAppIcon else { return false }
+            if isSearchPresented { return true }
+            guard isAppFrontmost, isSettingsPresented else { return false }
+            return settingsNavigationIdentifier == .menuBarLayout
+                || (settingsNavigationIdentifier == .hotkeys && isItemHotkeyListExpanded)
+        }
+
+        /// A standalone editor and Simple Mode can show rows outside the
+        /// Layout tab. They need a first snapshot even with a warm item list.
+        func needsPanelSnapshot(interval: TimeInterval) -> Bool {
+            !needsAllSections || interval <= 0
+        }
+
+        var hasVisibleConsumer: Bool {
+            needsAllSections || (isIceBarPresented && !prefersAppIcon)
+        }
+
+        /// An attention trigger can keep the loop alive with no visible UI.
+        /// Only add whole sections that the UI actually draws.
+        func consumerSections(iceBarSection: MenuBarSection.Name?) -> [MenuBarSection.Name] {
+            if needsAllSections { return MenuBarSection.Name.allCases }
+            guard isIceBarPresented, !prefersAppIcon, let iceBarSection else { return [] }
+            return [iceBarSection]
+        }
     }
 
     /// Builds a NavigationStateSnapshot in a single MainActor hop.
@@ -57,21 +83,19 @@ extension MenuBarItemImageCache {
         hasVisibleConsumer || (allowBackgroundCapture && isSettingsPaneOpen)
     }
 
-    /// Returns the identifiers a section needs in the next live capture.
-    ///
-    /// Visible consumers and global attention take the whole section; trigger-only
-    /// demand is intersected with it so unrelated icons stay out of the batch.
-    static nonisolated func requiredCaptureIdentifiers(
-        availableIdentifiers: some Sequence<String>,
+    /// Reuse a whole section without building a set of identifiers on every
+    /// frame. Only trigger-specific requests need to inspect individual tags.
+    static nonisolated func requiredCaptureItems(
+        availableItems: [MenuBarItem],
         consumerNeedsWholeSection: Bool,
         globalAttentionNeedsWholeSection: Bool,
         attentionTriggerIdentifiers: Set<String>
-    ) -> Set<String> {
-        let available = Set(availableIdentifiers)
+    ) -> [MenuBarItem] {
         if consumerNeedsWholeSection || globalAttentionNeedsWholeSection {
-            return available
+            return availableItems
         }
-        return available.intersection(attentionTriggerIdentifiers)
+        guard !attentionTriggerIdentifiers.isEmpty else { return [] }
+        return availableItems.filter { attentionTriggerIdentifiers.contains($0.tag.tagIdentifier) }
     }
 
     /// Refreshes the cache for currently visible consumers, or keeps a warm
@@ -86,7 +110,7 @@ extension MenuBarItemImageCache {
             makeNavigationStateSnapshot()
         }
 
-        let hasVisibleConsumer = hasVisibleCaptureConsumer(nav: nav)
+        let hasVisibleConsumer = nav.hasVisibleConsumer
 
         // Background capture is gated by isSettingsPaneOpen (#759).
         guard Self.shouldAllowBackgroundCapture(
@@ -108,106 +132,76 @@ extension MenuBarItemImageCache {
         }
     }
 
-    func hasVisibleCaptureConsumer(nav: NavigationStateSnapshot) -> Bool {
-        // App-icon mode renders no capture, so no visible consumer needs one.
-        if nav.prefersAppIcon {
-            return false
-        }
-        if nav.isIceBarPresented || nav.isSearchPresented {
-            return true
-        }
-
-        guard nav.isAppFrontmost, nav.isSettingsPresented else {
-            return false
-        }
-        switch nav.settingsNavigationIdentifier {
-        case .menuBarLayout:
-            return true
-        case .hotkeys:
-            // Read from the snapshot so it stays race-free off the main actor.
-            return nav.isItemHotkeyListExpanded
-        default:
-            return false
+    static func hasAttentionTargets(
+        in cache: MenuBarItemManager.ItemCache,
+        global: Bool,
+        identifiers: Set<String>
+    ) -> Bool {
+        if global, !cache[.hidden].isEmpty || !cache[.alwaysHidden].isEmpty { return true }
+        guard !identifiers.isEmpty else { return false }
+        return MenuBarSection.Name.allCases.contains { section in
+            cache[section].contains { identifiers.contains($0.tag.tagIdentifier) }
         }
     }
 
     @MainActor
-    func hasVisibleCaptureConsumer() -> Bool {
+    func startLiveRefreshIfNeeded(restart: Bool = false) {
         guard let appState else {
-            return false
-        }
-        let nav = NavigationStateSnapshot(
-            isIceBarPresented: appState.navigationState.isIceBarPresented,
-            isSearchPresented: appState.navigationState.isSearchPresented,
-            isAppFrontmost: appState.navigationState.isAppFrontmost,
-            isSettingsPresented: appState.navigationState.isSettingsPresented,
-            settingsNavigationIdentifier: appState.navigationState.settingsNavigationIdentifier,
-            isItemHotkeyListExpanded: isItemHotkeyListExpanded,
-            prefersAppIcon: appState.settings.advanced.alwaysUseAppIconForMenuBarItems
-        )
-        return hasVisibleCaptureConsumer(nav: nav)
-    }
-
-    @MainActor
-    func startLiveRefreshIfNeeded() {
-        guard appState != nil else {
             liveRefreshTask?.cancel()
             liveRefreshTask = nil
             return
         }
 
-        // Called from synchronous sink closures, hence the Task.
-        Task { [weak self] in
-            guard let self else { return }
-            let nav = await MainActor.run {
-                self.makeNavigationStateSnapshot()
-            }
-            let globalAttentionDetection = self.appState?.settings.advanced.surfaceItemsSeekingAttention == true
-            let needsRefresh = self.hasVisibleCaptureConsumer(nav: nav)
-                || !self.attentionDetectionItemIdentifiers.isEmpty
-                || globalAttentionDetection
-
-            if needsRefresh {
-                guard self.liveRefreshTask == nil else { return }
-                MenuBarItemImageCache.diagLog.debug(
-                    "Starting live refresh (iceBar=\(nav.isIceBarPresented), search=\(nav.isSearchPresented), settings=\(nav.isSettingsPresented), attentionTriggers=\(self.attentionDetectionItemIdentifiers.count), globalAttention=\(globalAttentionDetection))"
-                )
-                lastSCKRefreshAt = nil
-                lastHiddenRefreshAt = nil
-                lastAlwaysHiddenRefreshAt = nil
-                self.liveRefreshTask = Task { [weak self] in
-                    guard let self else { return }
-                    await self.runLiveRefreshLoop()
-                }
-            } else {
-                guard let task = self.liveRefreshTask else { return }
-                MenuBarItemImageCache.diagLog.debug("Stopping live refresh")
-                self.liveRefreshTask = nil
-                task.cancel()
+        let nav = makeNavigationStateSnapshot()
+        let settings = appState.settings.advanced
+        let needsRefresh = MenuBarLiveRefreshPolicy.shouldRun(
+            interval: settings.iconRefreshInterval,
+            hasPermission: appState.hasPermission(.screenRecording),
+            hasVisibleConsumer: nav.hasVisibleConsumer,
+            hasAttentionDemand: Self.hasAttentionTargets(
+                in: appState.itemManager.itemCache,
+                global: settings.surfaceItemsSeekingAttention,
+                identifiers: attentionDetectionItemIdentifiers
+            )
+        )
+        guard needsRefresh else {
+            guard let task = liveRefreshTask else { return }
+            liveRefreshTask = nil
+            task.cancel()
+            Task { [weak self] in
                 await task.value
-                guard self.liveRefreshTask == nil else { return }
-                await MenuBarCaptureService.Connection.shared.recycle()
+                guard let self, self.liveRefreshTask == nil else { return }
+                // Drain outstanding snapshots and recycle only if still idle.
+                await self.withCapturePermit {}
             }
+            return
+        }
+
+        guard restart || liveRefreshTask == nil else { return }
+        liveRefreshTask?.cancel()
+        lastSCKRefreshAt = nil
+        lastHiddenRefreshAt = nil
+        lastAlwaysHiddenRefreshAt = nil
+        liveRefreshTask = Task { [weak self] in
+            await self?.runLiveRefreshLoop()
         }
     }
 
     /// The centralized live refresh loop for image updates.
     ///
-    /// One loop serves every consumer view. refreshImages is @concurrent; only
-    /// navigation reads run on the main actor. Uses the weak appState to avoid a retain cycle.
+    /// One loop serves every consumer view. Capture and decoding run off the main actor.
     @MainActor
     private func runLiveRefreshLoop() async {
         MenuBarItemImageCache.diagLog.debug("Live refresh loop started")
 
+        var deferredHidden = false
         while !Task.isCancelled {
             guard let appState = self.appState else { break }
             let interval = appState.settings.advanced.iconRefreshInterval
-            guard interval > 0 else {
-                try? await Task.sleep(for: .seconds(1))
-                continue
-            }
+            // The settings observer restarts the loop if capture becomes available.
+            guard interval > 0, appState.hasPermission(.screenRecording) else { break }
 
-            let nav = appState.navigationState
+            let nav = makeNavigationStateSnapshot()
 
             let preferredDisplayID = preferredCaptureDisplayID(appState: appState)
             guard let resolvedScreen = Self.resolveScreen(preferredDisplayID: preferredDisplayID) else {
@@ -222,19 +216,9 @@ extension MenuBarItemImageCache {
                 )
             }
 
-            // Sections a UI consumer needs in full. Trigger demand is per identifier
-            // below, so one watched icon can't pull in a whole section.
-            var consumerSections = Set<MenuBarSection.Name>()
-            let isLayoutPane = nav.isSettingsPresented
-                && nav.settingsNavigationIdentifier == .menuBarLayout
-            let isHotkeyListVisible = nav.isSettingsPresented
-                && nav.settingsNavigationIdentifier == .hotkeys
-                && isItemHotkeyListExpanded
-            if nav.isSearchPresented || isLayoutPane || isHotkeyListVisible {
-                consumerSections = Set(MenuBarSection.Name.allCases)
-            } else if nav.isIceBarPresented, let current = appState.menuBarManager.iceBarPanelIfCreated?.currentSection {
-                consumerSections = [current]
-            }
+            let consumerSections = nav.consumerSections(
+                iceBarSection: appState.menuBarManager.iceBarPanelIfCreated?.currentSection
+            )
 
             let globalAttentionDetection = appState.settings.advanced.surfaceItemsSeekingAttention
             let triggerAttentionIdentifiers = attentionDetectionItemIdentifiers
@@ -264,23 +248,19 @@ extension MenuBarItemImageCache {
 
             let scale = screen.backingScaleFactor
             let now = ContinuousClock.now
-            var nextWake = now + .seconds(max(interval, Self.minIconRefreshInterval))
+            var needsVisible = false
 
             var hiddenItems = [MenuBarItem]()
             var alwaysHiddenItems = [MenuBarItem]()
             var capturedTags = [MenuBarItemTag]()
 
             for section in sections {
-                let availableItems = appState.itemManager.itemCache.managedItems(for: section)
-                let requiredIdentifiers = Self.requiredCaptureIdentifiers(
-                    availableIdentifiers: availableItems.map(\.tag.tagIdentifier),
+                let items = Self.requiredCaptureItems(
+                    availableItems: appState.itemManager.itemCache.managedItems(for: section),
                     consumerNeedsWholeSection: consumerSections.contains(section),
                     globalAttentionNeedsWholeSection: globalAttentionDetection && section != .visible,
                     attentionTriggerIdentifiers: triggerAttentionIdentifiers
                 )
-                let items = availableItems.filter {
-                    requiredIdentifiers.contains($0.tag.tagIdentifier)
-                }
                 guard !items.isEmpty else { continue }
                 guard let sectionInterval = MenuBarLiveRefreshPolicy.refreshInterval(
                     for: section,
@@ -290,6 +270,7 @@ extension MenuBarItemImageCache {
 
                 switch section {
                 case .visible:
+                    needsVisible = true
                     if MenuBarLiveRefreshPolicy.isDue(
                         lastCaptureAt: lastSCKRefreshAt,
                         now: now,
@@ -300,18 +281,10 @@ extension MenuBarItemImageCache {
                             "liveRefresh (SCK): section=\(section.logString) items=\(items.count)"
                         )
                         await withCapturePermit {
-                            await refreshImages(of: items, scale: scale, viaSCK: true)
+                            let captured = await refreshImages(of: items, scale: scale, viaSCK: true)
+                            capturedTags.append(contentsOf: captured)
                         }
-                        capturedTags.append(contentsOf: items.map(\.tag))
                     }
-                    nextWake = min(
-                        nextWake,
-                        MenuBarLiveRefreshPolicy.nextDeadline(
-                            capturedAt: lastSCKRefreshAt ?? now,
-                            interval: duration,
-                            now: ContinuousClock.now
-                        )
-                    )
                 case .hidden:
                     hiddenItems = items
                 case .alwaysHidden:
@@ -338,59 +311,46 @@ extension MenuBarItemImageCache {
                     interval: .seconds(alwaysInterval ?? 1)
                 )
 
-            switch MenuBarLiveRefreshPolicy.nextOffscreenSection(
+            let selected = MenuBarLiveRefreshPolicy.nextOffscreenSection(
                 hiddenDue: hiddenDue,
-                alwaysHiddenDue: alwaysDue
-            ) {
+                alwaysHiddenDue: alwaysDue,
+                deferredHidden: deferredHidden
+            )
+            deferredHidden = hiddenDue && selected == .alwaysHidden
+            switch selected {
             case .hidden:
                 lastHiddenRefreshAt = now
                 MenuBarItemImageCache.diagLog.debug("liveRefresh (capture): hidden items=\(hiddenItems.count)")
                 await withCapturePermit {
-                    await refreshImages(of: hiddenItems, scale: scale)
+                    let captured = await refreshImages(of: hiddenItems, scale: scale)
+                    capturedTags.append(contentsOf: captured)
                 }
-                capturedTags.append(contentsOf: hiddenItems.map(\.tag))
             case .alwaysHidden:
                 lastAlwaysHiddenRefreshAt = now
                 MenuBarItemImageCache.diagLog.debug(
                     "liveRefresh (capture): alwaysHidden items=\(alwaysHiddenItems.count)"
                 )
                 await withCapturePermit {
-                    await refreshImages(of: alwaysHiddenItems, scale: scale)
+                    let captured = await refreshImages(of: alwaysHiddenItems, scale: scale)
+                    capturedTags.append(contentsOf: captured)
                 }
-                capturedTags.append(contentsOf: alwaysHiddenItems.map(\.tag))
             case .visible, nil:
                 break
             }
 
-            await MainActor.run {
+            if !capturedTags.isEmpty, !Task.isCancelled {
                 storeImages(for: screen.displayID, capturedTags: capturedTags)
             }
 
-            if let hiddenInterval, !hiddenItems.isEmpty {
-                nextWake = min(
-                    nextWake,
-                    MenuBarLiveRefreshPolicy.nextDeadline(
-                        capturedAt: lastHiddenRefreshAt ?? now,
-                        interval: .seconds(hiddenInterval),
-                        now: ContinuousClock.now
-                    )
-                )
-            }
-            if let alwaysInterval, !alwaysHiddenItems.isEmpty {
-                nextWake = min(
-                    nextWake,
-                    MenuBarLiveRefreshPolicy.nextDeadline(
-                        capturedAt: lastAlwaysHiddenRefreshAt ?? now,
-                        interval: .seconds(alwaysInterval),
-                        now: ContinuousClock.now
-                    )
-                )
-            }
-
-            let sleep = nextWake - ContinuousClock.now
-            if sleep > .zero {
-                try? await Task.sleep(for: sleep)
-            }
+            let nextWake = MenuBarLiveRefreshPolicy.nextWake(
+                visible: needsVisible ? lastSCKRefreshAt : nil,
+                hidden: hiddenItems.isEmpty ? nil : lastHiddenRefreshAt,
+                alwaysHidden: alwaysHiddenItems.isEmpty ? nil : lastAlwaysHiddenRefreshAt,
+                deferredHidden: deferredHidden,
+                target: interval,
+                now: .now
+            )
+            try? await Task.sleep(until: nextWake, clock: .continuous)
         }
 
         MenuBarItemImageCache.diagLog.debug("Live refresh loop stopped")

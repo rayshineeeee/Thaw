@@ -305,7 +305,7 @@ final class MenuBarItemImageCache: @unchecked Sendable {
         loadFromDisk()
 
         // Background prewarming is gated by isSettingsPaneOpen.
-        let hasVisible = hasVisibleCaptureConsumer()
+        let hasVisible = makeNavigationStateSnapshot().hasVisibleConsumer
         guard hasVisible else {
             return
         }
@@ -386,6 +386,11 @@ final class MenuBarItemImageCache: @unchecked Sendable {
                     guard let self else { return }
                     guard cache != previous else { continue }
                     previous = cache
+                    if !self.attentionDetectionItemIdentifiers.isEmpty
+                        || self.appState?.settings.advanced.surfaceItemsSeekingAttention == true
+                    {
+                        self.startLiveRefreshIfNeeded()
+                    }
                     self.itemCacheChangeSubject.send(())
                 }
             }
@@ -403,7 +408,7 @@ final class MenuBarItemImageCache: @unchecked Sendable {
                 }
                 // The open layout pane may need new items, so it counts as a consumer.
                 let nav = self.makeNavigationStateSnapshot()
-                let hasVisible = self.hasVisibleCaptureConsumer(nav: nav)
+                let hasVisible = nav.hasVisibleConsumer
                 let settingsOpen = self.isSettingsPaneOpen && !nav.prefersAppIcon
                 guard hasVisible || settingsOpen else {
                     return
@@ -418,6 +423,7 @@ final class MenuBarItemImageCache: @unchecked Sendable {
             .store(in: &c)
 
             // Starts/stops live refresh. No debounce: startLiveRefreshIfNeeded() is idempotent.
+            navigationStateObservationTask?.cancel()
             navigationStateObservationTask = Task { @MainActor [weak self, navigationState = appState.navigationState] in
                 let changes = observedValues {
                     (
@@ -437,13 +443,16 @@ final class MenuBarItemImageCache: @unchecked Sendable {
             // Restart the loop when cadence, attention demand, or app-icon mode
             // changes. The first observation starts detection with no UI consumer.
             let advancedSettings = appState.settings.advanced
+            let screenRecording = appState.permissions.screenRecording
+            iconRefreshIntervalObservationTask?.cancel()
             iconRefreshIntervalObservationTask = Task { @MainActor [weak self] in
-                var previous: (interval: TimeInterval, globalAttention: Bool, prefersAppIcon: Bool)?
+                var previous: (interval: TimeInterval, globalAttention: Bool, prefersAppIcon: Bool, hasPermission: Bool)?
                 let changes = observedValues {
                     (
                         interval: advancedSettings.iconRefreshInterval,
                         globalAttention: advancedSettings.surfaceItemsSeekingAttention,
-                        prefersAppIcon: advancedSettings.alwaysUseAppIconForMenuBarItems
+                        prefersAppIcon: advancedSettings.alwaysUseAppIconForMenuBarItems,
+                        hasPermission: screenRecording.hasPermission
                     )
                 }
                 for await state in changes {
@@ -451,11 +460,10 @@ final class MenuBarItemImageCache: @unchecked Sendable {
                     guard previous?.interval != state.interval
                         || previous?.globalAttention != state.globalAttention
                         || previous?.prefersAppIcon != state.prefersAppIcon
+                        || previous?.hasPermission != state.hasPermission
                     else { continue }
+                    self.startLiveRefreshIfNeeded(restart: previous != nil)
                     previous = state
-                    self.liveRefreshTask?.cancel()
-                    self.liveRefreshTask = nil
-                    self.startLiveRefreshIfNeeded()
                 }
             }
         }

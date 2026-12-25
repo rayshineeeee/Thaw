@@ -349,8 +349,8 @@ extension MenuBarItemImageCache {
 
     /// Lightweight image refresh for the IceBar.
     ///
-    /// One composite capture, cropped per item. Updates LRU order but skips
-    /// eviction, failure tracking, and cleanup, and skips unchanged images.
+    /// One composite capture, cropped per item. Skips unchanged images and
+    /// checks eviction only when the set of cached items grows.
     ///
     /// @concurrent because nonisolated alone stays on the caller's actor
     /// (SE-0461), which would put the capture work on the main thread.
@@ -359,10 +359,10 @@ extension MenuBarItemImageCache {
         of items: [MenuBarItem],
         scale: CGFloat,
         viaSCK: Bool = false
-    ) async {
+    ) async -> [MenuBarItemTag] {
+        guard !Task.isCancelled else { return [] }
         if !viaSCK {
-            await refreshImagesFromCaptureService(items: items, scale: scale)
-            return
+            return await refreshImagesFromCaptureService(items: items, scale: scale)
         }
 
         var windowIDs = [CGWindowID]()
@@ -388,7 +388,7 @@ extension MenuBarItemImageCache {
 
         guard !windowIDs.isEmpty else {
             MenuBarItemImageCache.diagLog.debug("refreshImages: no items with bounds, skipping")
-            return
+            return []
         }
 
         // SCK is leak-free but display-bounded, so only for on-screen items.
@@ -398,7 +398,7 @@ extension MenuBarItemImageCache {
         )
         guard let compositeImage else {
             MenuBarItemImageCache.diagLog.debug("refreshImages: capture failed, skipping")
-            return
+            return []
         }
 
         // A 2x capture of a 1x display is a good image, not a mismatch (#990).
@@ -410,7 +410,7 @@ extension MenuBarItemImageCache {
             MenuBarItemImageCache.diagLog.debug(
                 "refreshImages: implausible scale (\(compositeImage.width)px for a \(boundsUnion.width)pt union at expected scale \(scale)), skipping"
             )
-            return
+            return []
         }
         if effectiveScale != scale {
             MenuBarItemImageCache.diagLog.debug(
@@ -420,7 +420,7 @@ extension MenuBarItemImageCache {
 
         guard !compositeImage.isTransparent() else {
             MenuBarItemImageCache.diagLog.debug("refreshImages: composite is transparent, skipping")
-            return
+            return []
         }
 
         var newImages = [MenuBarItemTag: CapturedImage]()
@@ -439,8 +439,9 @@ extension MenuBarItemImageCache {
             newImages[item.tag] = CapturedImage(cgImage: image, scale: effectiveScale)
         }
 
-        guard !newImages.isEmpty, !Task.isCancelled else { return }
+        guard !newImages.isEmpty, !Task.isCancelled else { return [] }
         await applyRefreshedImages(newImages)
+        return Array(newImages.keys)
     }
 
     /// Offscreen items go through the recyclable SkyLight helper so the
@@ -448,9 +449,9 @@ extension MenuBarItemImageCache {
     private nonisolated func refreshImagesFromCaptureService(
         items: [MenuBarItem],
         scale: CGFloat
-    ) async {
+    ) async -> [MenuBarItemTag] {
         let windowIDs = items.map(\.windowID)
-        guard !windowIDs.isEmpty else { return }
+        guard !windowIDs.isEmpty else { return [] }
         var storage = [CGWindowID: MenuBarItem]()
         for item in items {
             storage[item.windowID] = item
@@ -460,7 +461,7 @@ extension MenuBarItemImageCache {
             scale: scale,
             option: captureOption
         )
-        guard !frames.isEmpty, !Task.isCancelled else { return }
+        guard !frames.isEmpty, !Task.isCancelled else { return [] }
 
         var newImages = [MenuBarItemTag: CapturedImage]()
         for frame in frames {
@@ -469,15 +470,16 @@ extension MenuBarItemImageCache {
             else { continue }
             newImages[item.tag] = CapturedImage(cgImage: image, scale: CGFloat(frame.scale))
         }
-        guard !newImages.isEmpty, !Task.isCancelled else { return }
+        guard !newImages.isEmpty, !Task.isCancelled else { return [] }
         await applyRefreshedImages(newImages)
+        return Array(newImages.keys)
     }
 
     /// Captures a fresh batch for image-comparison triggers via the helper process.
     func captureCurrentImages(
         forItemIdentifiers identifiers: Set<String>
     ) async -> [String: CGImage] {
-        guard let appState, !identifiers.isEmpty else { return [:] }
+        guard let appState, appState.hasPermission(.screenRecording), !identifiers.isEmpty else { return [:] }
 
         let requests: [IdentifierCaptureRequest] = appState.itemManager.itemCache.managedItems.compactMap { item in
             let identifier = item.tag.tagIdentifier
@@ -491,17 +493,15 @@ extension MenuBarItemImageCache {
             return [:]
         }
 
-        do {
-            try await captureSemaphore.wait()
-        } catch {
-            return [:]
+        var captured = [String: CGImage]()
+        await withCapturePermit {
+            guard appState.hasPermission(.screenRecording) else { return }
+            captured = await Self.captureCurrentImages(
+                requests: requests,
+                scale: screen.screen.backingScaleFactor,
+                option: captureOption
+            )
         }
-        let captured = await Self.captureCurrentImages(
-            requests: requests,
-            scale: screen.screen.backingScaleFactor,
-            option: captureOption
-        )
-        await captureSemaphore.signal()
         return captured
     }
 
@@ -532,12 +532,16 @@ extension MenuBarItemImageCache {
         return images
     }
 
-    private func applyRefreshedImages(_ newImages: [MenuBarItemTag: CapturedImage]) {
+    func applyRefreshedImages(_ newImages: [MenuBarItemTag: CapturedImage]) {
+        let beforeCount = images.count
         var updatedCount = 0
         for (tag, newImage) in newImages where !CapturedImage.isVisuallyEqual(images[tag], newImage) {
             images[tag] = newImage
             updateAccessOrder(for: tag)
             updatedCount += 1
+        }
+        if images.count > beforeCount {
+            pruneAfterInsertion(of: newImages.keys)
         }
         // Record unchanged captures too: steady samples are what age a blink out.
         recordForAttention(newImages)
