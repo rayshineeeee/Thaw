@@ -319,7 +319,7 @@ extension MenuBarItemManager {
             )
             guard let appState = self.appState else { return }
             appState.imageCache.performCacheCleanup()
-            await appState.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
+            await appState.imageCache.updateCache(afterLayoutChange: true)
         }
     }
 

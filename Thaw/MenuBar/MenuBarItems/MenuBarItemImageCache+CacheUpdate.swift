@@ -242,28 +242,26 @@ extension MenuBarItemImageCache {
         await updateCacheWithoutChecks(sections: sections)
     }
 
-    /// Updates the cache for all sections, if necessary.
+    /// A completed layout apply can refresh the open editor immediately.
+    /// A background restore still needs item discovery, but no screenshots.
     @MainActor
-    func updateCache(nav: NavigationStateSnapshot? = nil) async {
+    func updateCache(nav: NavigationStateSnapshot? = nil, afterLayoutChange: Bool = false) async {
         guard let appState else {
             return
         }
 
-        let navSnapshot: NavigationStateSnapshot = if let nav {
-            nav
-        } else {
-            await MainActor.run {
-                makeNavigationStateSnapshot()
-            }
-        }
-
-        let sectionsNeedingDisplay = navSnapshot.consumerSections(
-            iceBarSection: appState.menuBarManager.iceBarPanelIfCreated?.currentSection
+        let navSnapshot = nav ?? makeNavigationStateSnapshot()
+        let layoutPaneOpen = afterLayoutChange && isSettingsPaneOpen
+        let sections = navSnapshot.consumerSections(
+            iceBarSection: appState.menuBarManager.iceBarPanelIfCreated?.currentSection,
+            layoutPaneOpen: layoutPaneOpen
         )
+        guard !sections.isEmpty else { return }
 
         await updateCache(
-            sections: sectionsNeedingDisplay,
-            skipRecentMoveCheck: navSnapshot.isIceBarPresented,
+            sections: sections,
+            skipRecentMoveCheck: afterLayoutChange || navSnapshot.isIceBarPresented,
+            allowBackgroundCapture: layoutPaneOpen,
             nav: navSnapshot
         )
     }

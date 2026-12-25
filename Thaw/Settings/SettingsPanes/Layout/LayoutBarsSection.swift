@@ -46,6 +46,12 @@ struct LayoutBarsSection: View {
             Text("\(Text("Drag to arrange your menu bar items into different sections.")) \(Text("Move the New Items badge to choose where newly detected items will appear.")) \(Text("Items can also be arranged by ⌘ Command + dragging them in the menu bar.")) \(Text("Click an item to open it. Hidden items are temporarily revealed."))")
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear {
+            appState.imageCache.markSettingsPaneOpened()
+        }
+        .onDisappear {
+            appState.imageCache.markSettingsPaneClosed()
+        }
         .onReceive(
             NotificationCenter.default
                 .publisher(for: NSApplication.didChangeScreenParametersNotification)

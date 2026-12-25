@@ -266,8 +266,10 @@ final class MenuBarItemImageCache: @unchecked Sendable {
     /// Reciprocal of maxIconRefreshRate.
     static nonisolated let minIconRefreshInterval: TimeInterval = 1.0 / maxIconRefreshRate
 
-    /// Gates background prewarming so it stops when the layout pane closes (#759).
-    private(set) var isSettingsPaneOpen = false
+    /// Settings and the standalone layout editor can both be open. Stop
+    /// prewarming as soon as the last set of layout bars disappears (#759).
+    private var layoutPaneCount = 0
+    var isSettingsPaneOpen: Bool { layoutPaneCount > 0 }
 
     /// While collapsed nothing shows item icons, so the live capture loop stays off.
     private(set) var isItemHotkeyListExpanded = false {
@@ -321,13 +323,13 @@ final class MenuBarItemImageCache: @unchecked Sendable {
     /// Call from the layout pane's onAppear to enable background prewarming.
     @MainActor
     func markSettingsPaneOpened() {
-        isSettingsPaneOpen = true
+        layoutPaneCount += 1
     }
 
     /// Call from the layout pane's onDisappear to stop background prewarming.
     @MainActor
     func markSettingsPaneClosed() {
-        isSettingsPaneOpen = false
+        layoutPaneCount = max(0, layoutPaneCount - 1)
     }
 
     @MainActor

@@ -41,8 +41,13 @@ extension MenuBarItemImageCache {
 
         /// An attention trigger can keep the loop alive with no visible UI.
         /// Only add whole sections that the UI actually draws.
-        func consumerSections(iceBarSection: MenuBarSection.Name?) -> [MenuBarSection.Name] {
-            if needsAllSections { return MenuBarSection.Name.allCases }
+        func consumerSections(
+            iceBarSection: MenuBarSection.Name?,
+            layoutPaneOpen: Bool = false
+        ) -> [MenuBarSection.Name] {
+            if needsAllSections || (layoutPaneOpen && !prefersAppIcon) {
+                return MenuBarSection.Name.allCases
+            }
             guard isIceBarPresented, !prefersAppIcon, let iceBarSection else { return [] }
             return [iceBarSection]
         }
@@ -195,6 +200,7 @@ extension MenuBarItemImageCache {
         MenuBarItemImageCache.diagLog.debug("Live refresh loop started")
 
         var deferredHidden = false
+        var retries = MenuBarLiveRefreshPolicy.RetryDelays()
         while !Task.isCancelled {
             guard let appState = self.appState else { break }
             let interval = appState.settings.advanced.iconRefreshInterval
@@ -262,19 +268,13 @@ extension MenuBarItemImageCache {
                     attentionTriggerIdentifiers: triggerAttentionIdentifiers
                 )
                 guard !items.isEmpty else { continue }
-                guard let sectionInterval = MenuBarLiveRefreshPolicy.refreshInterval(
-                    for: section,
-                    target: interval
-                ) else { continue }
-                let duration = Duration.seconds(sectionInterval)
-
                 switch section {
                 case .visible:
                     needsVisible = true
                     if MenuBarLiveRefreshPolicy.isDue(
                         lastCaptureAt: lastSCKRefreshAt,
                         now: now,
-                        interval: duration
+                        interval: retries.interval(for: section, target: interval)
                     ) {
                         lastSCKRefreshAt = now
                         MenuBarItemImageCache.diagLog.debug(
@@ -282,6 +282,7 @@ extension MenuBarItemImageCache {
                         )
                         await withCapturePermit {
                             let captured = await refreshImages(of: items, scale: scale, viaSCK: true)
+                            retries.record(.visible, captured: !captured.isEmpty)
                             capturedTags.append(contentsOf: captured)
                         }
                     }
@@ -294,21 +295,17 @@ extension MenuBarItemImageCache {
 
             // One offscreen request in flight. Always Hidden goes first when
             // both are due so Hidden at 30 fps cannot starve its 1 fps slot.
-            let hiddenInterval = MenuBarLiveRefreshPolicy.refreshInterval(for: .hidden, target: interval)
-            let alwaysInterval = MenuBarLiveRefreshPolicy.refreshInterval(for: .alwaysHidden, target: interval)
             let hiddenDue = !hiddenItems.isEmpty
-                && hiddenInterval != nil
                 && MenuBarLiveRefreshPolicy.isDue(
                     lastCaptureAt: lastHiddenRefreshAt,
                     now: now,
-                    interval: .seconds(hiddenInterval ?? interval)
+                    interval: retries.interval(for: .hidden, target: interval)
                 )
             let alwaysDue = !alwaysHiddenItems.isEmpty
-                && alwaysInterval != nil
                 && MenuBarLiveRefreshPolicy.isDue(
                     lastCaptureAt: lastAlwaysHiddenRefreshAt,
                     now: now,
-                    interval: .seconds(alwaysInterval ?? 1)
+                    interval: retries.interval(for: .alwaysHidden, target: interval)
                 )
 
             let selected = MenuBarLiveRefreshPolicy.nextOffscreenSection(
@@ -323,6 +320,7 @@ extension MenuBarItemImageCache {
                 MenuBarItemImageCache.diagLog.debug("liveRefresh (capture): hidden items=\(hiddenItems.count)")
                 await withCapturePermit {
                     let captured = await refreshImages(of: hiddenItems, scale: scale)
+                    retries.record(.hidden, captured: !captured.isEmpty)
                     capturedTags.append(contentsOf: captured)
                 }
             case .alwaysHidden:
@@ -332,6 +330,7 @@ extension MenuBarItemImageCache {
                 )
                 await withCapturePermit {
                     let captured = await refreshImages(of: alwaysHiddenItems, scale: scale)
+                    retries.record(.alwaysHidden, captured: !captured.isEmpty)
                     capturedTags.append(contentsOf: captured)
                 }
             case .visible, nil:
@@ -348,7 +347,8 @@ extension MenuBarItemImageCache {
                 alwaysHidden: alwaysHiddenItems.isEmpty ? nil : lastAlwaysHiddenRefreshAt,
                 deferredHidden: deferredHidden,
                 target: interval,
-                now: .now
+                now: .now,
+                retries: retries
             )
             try? await Task.sleep(until: nextWake, clock: .continuous)
         }

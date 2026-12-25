@@ -134,6 +134,34 @@ struct MenuBarLiveRefreshPolicyTests {
         #expect(hiddenCaptures == 29)
     }
 
+    @Test("A failing section slows independently and recovers on the first good frame")
+    func failedCaptureCadence() {
+        var retries = MenuBarLiveRefreshPolicy.RetryDelays()
+        let start = ContinuousClock.now
+        var attempt = start
+        var attempts = 0
+        while attempt < start + .seconds(4), attempts < 17 {
+            attempts += 1
+            retries.record(.visible, captured: false)
+            attempt = MenuBarLiveRefreshPolicy.nextWake(
+                visible: attempt, hidden: nil, alwaysHidden: nil, deferredHidden: false,
+                target: 0.25, now: attempt, retries: retries
+            )
+        }
+        #expect(attempts == 4)
+        #expect(retries.interval(for: .visible, target: 0.25) == .seconds(2))
+        #expect(retries.interval(for: .visible, target: 3) == .seconds(3))
+        #expect(retries.interval(for: .hidden, target: 0.25) == .milliseconds(250))
+        #expect(retries.interval(for: .alwaysHidden, target: 0.25) == .seconds(1))
+        let next = MenuBarLiveRefreshPolicy.nextWake(
+            visible: start, hidden: start, alwaysHidden: nil, deferredHidden: false,
+            target: 0.25, now: start, retries: retries
+        )
+        #expect(next == start + .milliseconds(250))
+        retries.record(.visible, captured: true)
+        #expect(retries.interval(for: .visible, target: 0.25) == .milliseconds(250))
+    }
+
     @Test("A slow section cannot trigger an immediate catch-up tick")
     func loopDeadlineHonorsOverrun() {
         let start = ContinuousClock.now

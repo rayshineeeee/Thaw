@@ -18,6 +18,25 @@ nonisolated enum MenuBarLiveRefreshPolicy {
         interval > 0 && hasPermission && (hasVisibleConsumer || hasAttentionDemand)
     }
 
+    /// An empty capture can persist for a whole session. Slow down only the
+    /// failing section and let its next good frame restore the requested rate.
+    struct RetryDelays {
+        private var delays: [MenuBarSection.Name: TimeInterval] = [:]
+
+        mutating func record(_ section: MenuBarSection.Name, captured: Bool) {
+            if captured {
+                delays.removeValue(forKey: section)
+            } else {
+                delays[section] = min(2, (delays[section] ?? 0.25) * 2)
+            }
+        }
+
+        func interval(for section: MenuBarSection.Name, target: TimeInterval) -> Duration {
+            let base = refreshInterval(for: section, target: target) ?? MenuBarItemImageCache.minIconRefreshInterval
+            return .seconds(max(base, delays[section] ?? 0))
+        }
+    }
+
     /// Returns the live interval for section, or nil when refresh is Off.
     static func refreshInterval(
         for section: MenuBarSection.Name,
@@ -65,7 +84,8 @@ nonisolated enum MenuBarLiveRefreshPolicy {
         alwaysHidden: ContinuousClock.Instant?,
         deferredHidden: Bool,
         target: TimeInterval,
-        now: ContinuousClock.Instant
+        now: ContinuousClock.Instant,
+        retries: RetryDelays = RetryDelays()
     ) -> ContinuousClock.Instant {
         let floor = MenuBarItemImageCache.minIconRefreshInterval
         if deferredHidden {
@@ -74,12 +94,14 @@ nonisolated enum MenuBarLiveRefreshPolicy {
             return now + .seconds(floor)
         }
 
-        let interval = Duration.seconds(max(target, floor))
-        let alwaysInterval = Duration.seconds(max(target, MenuBarCaptureService.minAlwaysHiddenInterval))
-        let visibleDue = visible.map { nextDeadline(capturedAt: $0, interval: interval, now: now) }
-        let hiddenDue = hidden.map { nextDeadline(capturedAt: $0, interval: interval, now: now) }
-        let alwaysDue = alwaysHidden.map { nextDeadline(capturedAt: $0, interval: alwaysInterval, now: now) }
-        return [visibleDue, hiddenDue, alwaysDue].compactMap(\.self).min() ?? now + interval
+        func deadline(_ capturedAt: ContinuousClock.Instant?, for section: MenuBarSection.Name) -> ContinuousClock.Instant? {
+            capturedAt.map { nextDeadline(capturedAt: $0, interval: retries.interval(for: section, target: target), now: now) }
+        }
+        return [
+            deadline(visible, for: .visible),
+            deadline(hidden, for: .hidden),
+            deadline(alwaysHidden, for: .alwaysHidden),
+        ].compactMap(\.self).min() ?? now + .seconds(max(target, floor))
     }
 
     /// Drops missed frames: if capture overran interval, wait a full interval

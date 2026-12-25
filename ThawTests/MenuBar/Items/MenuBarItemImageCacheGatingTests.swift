@@ -112,6 +112,38 @@ struct MenuBarItemImageCacheGatingTests {
         #expect(selected == ["one", "two", "one", "two"])
     }
 
+    @Test("A background layout apply needs screenshots only for open editors showing previews")
+    @MainActor
+    func layoutApplyDemand() {
+        for prefersAppIcon in [false, true] {
+            let nav = MenuBarItemImageCache.NavigationStateSnapshot(
+                isIceBarPresented: false,
+                isSearchPresented: false,
+                isAppFrontmost: false,
+                isSettingsPresented: false,
+                settingsNavigationIdentifier: nil,
+                isItemHotkeyListExpanded: false,
+                prefersAppIcon: prefersAppIcon
+            )
+            #expect(nav.consumerSections(iceBarSection: nil).isEmpty)
+            let expected = prefersAppIcon ? [] : MenuBarSection.Name.allCases
+            #expect(nav.consumerSections(iceBarSection: nil, layoutPaneOpen: true) == expected)
+        }
+    }
+
+    @Test("Background image updates stop when the last layout editor disappears")
+    @MainActor
+    func overlappingLayoutEditors() {
+        let cache = MenuBarItemImageCache()
+        #expect(!cache.isSettingsPaneOpen)
+        cache.markSettingsPaneOpened()
+        cache.markSettingsPaneOpened()
+        cache.markSettingsPaneClosed()
+        #expect(cache.isSettingsPaneOpen)
+        cache.markSettingsPaneClosed()
+        #expect(!cache.isSettingsPaneOpen)
+    }
+
     @Test("An unfocused layout pane does not widen a background attention request")
     @MainActor
     func backgroundLayoutKeepsTriggerCapturesNarrow() {

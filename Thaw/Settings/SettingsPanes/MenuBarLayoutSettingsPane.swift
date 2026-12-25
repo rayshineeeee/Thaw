@@ -38,14 +38,6 @@ struct MenuBarLayoutSettingsPane: View {
                     alwaysHiddenEnabled: appState.settings.advanced.enableAlwaysHiddenSection
                 )
             }
-            .onAppear {
-                appState.imageCache.markSettingsPaneOpened()
-            }
-            .onDisappear {
-                // Bounds how long background captures, including the leaking
-                // SkyLight offscreen path, can run.
-                appState.imageCache.markSettingsPaneClosed()
-            }
         }
     }
 
