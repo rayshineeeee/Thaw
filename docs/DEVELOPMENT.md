@@ -40,3 +40,32 @@ xcodebuild test -project Thaw.xcodeproj -scheme Thaw -destination 'platform=macO
 - [Release verification](VERIFYING_RELEASES.md).
 - [URI schemes](URI_SCHEMES.md).
 - [Frequent issues](../FREQUENT_ISSUES.md).
+
+## Check memory after repeated layout changes
+
+On macOS 26, a cancelled observation can remain registered until the next
+write to its source. Icon preferences and trigger settings may stay unchanged
+for weeks. The regression test in `ObservedValuesTests` checks that both
+cancellation and leaving the loop release the registration without a write.
+
+Run these from the repository root to compare the Thaw 2 branch at the time
+of the fix with the current checkout.
+
+```sh
+bash scripts/benchmark-observations.sh b82f2444
+bash scripts/benchmark-observations.sh
+```
+
+Each run starts a new optimized process. After warmup it rebuilds subscriptions
+for 25 items 5,000 times, checks the initial values and image updates, and
+waits for all consumers to finish. Set `ITEMS` and `ROUNDS` to vary the load.
+On macOS 26, `--native` also tests the direct Swift Observations loop used
+in 2.1.0.
+
+On one Apple silicon Mac running macOS 26.6.2, process footprint grew from
+3.39 to 223.06 MiB before the fix and from 2.72 to 3.03 MiB after it.
+This measures the observation workload in isolation. For the application,
+measure the Release process and its XPC helpers separately with
+`footprint --swapped <pid>`. Compare the same permissions, display layout,
+settings and time since launch. Open, close and reopen Settings and both
+editors, then check the settled footprint again with the panels closed.

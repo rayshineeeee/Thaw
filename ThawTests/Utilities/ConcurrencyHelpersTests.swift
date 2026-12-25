@@ -6,9 +6,49 @@
 //  Licensed under the GNU GPLv3
 
 import Foundation
+import Observation
 import os.lock
 import Testing
 @testable import Thaw
+
+@Suite("Observed values", .timeLimit(.minutes(1)))
+@MainActor
+struct ObservedValuesTests {
+    /// A subscript key path holds its index as long as the registration lives.
+    /// Watching that index lets us detect a stale registration even after the
+    /// value closure and the consuming task have both gone away.
+    private final class Source: Observable {
+        private let registrar = ObservationRegistrar()
+
+        subscript(index: NSObject) -> Bool {
+            registrar.access(self, keyPath: \.[index])
+            return false
+        }
+    }
+
+    @Test("Stopping a stream releases its key path without another write", arguments: [false, true])
+    func releasesRegistration(cancel: Bool) async throws {
+        let source = Source()
+        weak var probe: NSObject?
+        let task = Task { @MainActor in
+            let key = NSObject()
+            probe = key
+            for await _ in observedValues({ source[key] }) {
+                if !cancel { break }
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        await task.value
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while probe != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        withExtendedLifetime(source) {
+            #expect(probe == nil)
+        }
+    }
+}
 
 /// Covers the Task timeout helpers: withTimeout, the Task(timeout:)
 /// initializer, and Task.detached(timeout:).

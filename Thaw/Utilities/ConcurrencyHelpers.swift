@@ -9,7 +9,6 @@
 import AsyncAlgorithms
 import Foundation
 import Observation
-import os.lock
 
 // MARK: - Debounced Notification Task
 
@@ -42,76 +41,46 @@ func debouncedNotificationTask(
 
 // MARK: - Observed Values
 
-/// The current value, then each change. Observations on macOS 26; before it, a re-armed
-/// withObservationTracking that keeps only the newest value, as Observations does.
+/// A one-shot registration stays on its sources until one of them changes.
+/// Include the stream's lifetime so ending the stream removes the registration
+/// even when the observed settings never change again.
+@MainActor
+@Observable
+private final class ObservationLifetime {
+    var isFinished = false
+}
+
+/// Yields the current value, then the newest value after each burst of changes.
 @MainActor
 func observedValues<Value: Sendable>(
     _ value: @escaping @MainActor () -> Value
 ) -> AsyncStream<Value> {
-    if #available(macOS 26.0, *) {
-        let changes = Observations { value() }
-        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let task = Task { @MainActor in
-                await forward(changes, to: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-    return trackedValues(value)
-}
-
-@available(macOS 26.0, *)
-@MainActor
-private func forward<Value: Sendable>(
-    _ changes: Observations<Value, Never>,
-    to continuation: AsyncStream<Value>.Continuation
-) async {
-    for await newValue in changes {
-        continuation.yield(newValue)
-    }
-    continuation.finish()
-}
-
-/// The withObservationTracking stream observedValues uses before macOS 26.
-@MainActor
-func trackedValues<Value: Sendable>(
-    _ value: @escaping @MainActor () -> Value
-) -> AsyncStream<Value> {
     AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-        let isFinished = OSAllocatedUnfairLock(initialState: false)
-        continuation.onTermination = { _ in markFinished(isFinished) }
-        trackObservedValue(value, into: continuation, isFinished: isFinished)
+        let lifetime = ObservationLifetime()
+        continuation.onTermination = { _ in
+            Task { @MainActor in lifetime.isFinished = true }
+        }
+        trackObservedValue(value, into: continuation, lifetime: lifetime)
     }
-}
-
-private nonisolated func markFinished(_ isFinished: OSAllocatedUnfairLock<Bool>) {
-    isFinished.withLock { $0 = true }
 }
 
 @MainActor
 private func trackObservedValue<Value: Sendable>(
     _ value: @escaping @MainActor () -> Value,
     into continuation: AsyncStream<Value>.Continuation,
-    isFinished: OSAllocatedUnfairLock<Bool>
+    lifetime: ObservationLifetime
 ) {
-    guard !isFinished.withLock({ $0 }) else { return }
+    guard !lifetime.isFinished else { return }
     let newValue = withObservationTracking {
-        value()
+        _ = lifetime.isFinished
+        return value()
     } onChange: {
-        retrackObservedValue(value, into: continuation, isFinished: isFinished)
+        // onChange runs before the setter commits. Read again on the next turn.
+        Task { @MainActor in
+            trackObservedValue(value, into: continuation, lifetime: lifetime)
+        }
     }
     continuation.yield(newValue)
-}
-
-/// The onChange fires before the change lands, so the value is read again once it has.
-private nonisolated func retrackObservedValue<Value: Sendable>(
-    _ value: @escaping @MainActor () -> Value,
-    into continuation: AsyncStream<Value>.Continuation,
-    isFinished: OSAllocatedUnfairLock<Bool>
-) {
-    Task { @MainActor in
-        trackObservedValue(value, into: continuation, isFinished: isFinished)
-    }
 }
 
 // MARK: - Task Timeout

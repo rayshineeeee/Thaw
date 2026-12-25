@@ -42,7 +42,7 @@ struct MacOS15FallbackTests {
     @Test("The tracking stream yields the current value, then each change")
     func trackedValuesYieldChanges() async {
         let counter = Counter()
-        var iterator = trackedValues { counter.value }.makeAsyncIterator()
+        var iterator = observedValues { counter.value }.makeAsyncIterator()
 
         #expect(await iterator.next() == 0)
         counter.value = 1
@@ -51,22 +51,18 @@ struct MacOS15FallbackTests {
         #expect(await iterator.next() == 2)
     }
 
-    @Test("A cancelled tracking stream stops")
+    @Test("A burst of writes delivers the latest value")
     func trackedValuesStop() async {
         let counter = Counter()
-        let task = Task { @MainActor in
-            var seen = [Int]()
-            for await value in trackedValues({ counter.value }) {
-                seen.append(value)
-                if seen.count == 2 {
-                    break
-                }
+        var seen = [Int]()
+        for await value in observedValues({ counter.value }) {
+            seen.append(value)
+            if seen.count == 2 {
+                break
             }
-            return seen
+            counter.value = 1
+            counter.value = 5
         }
-        await Task.yield()
-        counter.value = 5
-
-        #expect(await task.value == [0, 5])
+        #expect(seen == [0, 5])
     }
 }
