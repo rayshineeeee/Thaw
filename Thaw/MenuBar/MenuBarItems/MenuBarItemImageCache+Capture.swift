@@ -201,6 +201,7 @@ extension MenuBarItemImageCache {
         var skippedCount = 0
 
         for item in items {
+            guard !Task.isCancelled else { break }
             if shouldSkipCapture(for: item) {
                 MenuBarItemImageCache.diagLog.debug(
                     "Skipping capture for repeatedly failing item: \(item.logString)"
@@ -347,6 +348,13 @@ extension MenuBarItemImageCache {
         return individualResult
     }
 
+    /// ScreenCaptureKit can refuse a group but accept its windows individually.
+    /// Fill missing previews once, without polling every icon on a failed frame.
+    func missingPreviews(afterFailedGroup items: [MenuBarItem]) -> [MenuBarItem] {
+        guard items.count > 1 else { return [] }
+        return items.filter { !$0.isControlItem && images[$0.tag] == nil }
+    }
+
     /// Lightweight image refresh for the IceBar.
     ///
     /// One composite capture, cropped per item. Skips unchanged images and
@@ -397,8 +405,14 @@ extension MenuBarItemImageCache {
             option: captureOption
         )
         guard let compositeImage else {
-            MenuBarItemImageCache.diagLog.debug("refreshImages: capture failed, skipping")
-            return []
+            guard !Task.isCancelled else { return [] }
+            let attempted = windowIDs.compactMap { storage[$0]?.0 }
+            let missing = await missingPreviews(afterFailedGroup: attempted)
+            guard !missing.isEmpty else { return [] }
+            let recovered = await individualCapture(missing, scale: scale)
+            guard !recovered.images.isEmpty, !Task.isCancelled else { return [] }
+            await applyRefreshedImages(recovered.images)
+            return Array(recovered.images.keys)
         }
 
         // A 2x capture of a 1x display is a good image, not a mismatch (#990).

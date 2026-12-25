@@ -147,6 +147,23 @@ struct MenuBarItemImageCacheObservationTests {
         #expect(cache.trimmedImages.isEmpty)
     }
 
+    @Test("A rejected group fills missing previews without retrying cached or control windows")
+    @MainActor
+    func missingPreviewsAfterFailedGroup() throws {
+        let existing = MenuBarItem.fixture(tag: makeTag(title: "Mail", windowID: 1), windowID: 1)
+        let missing = MenuBarItem.fixture(tag: makeTag(title: "Calendar", windowID: 2), windowID: 2)
+        let control = MenuBarItem.fixture(tag: .visibleControlItem, windowID: 3)
+        let capture = try MenuBarItemImageCache.CapturedImage(cgImage: #require(makeOpaqueImage()), scale: 1)
+        let cache = MenuBarItemImageCache(images: [existing.tag: capture])
+        let group = [existing, control, missing]
+
+        #expect(cache.missingPreviews(afterFailedGroup: [missing]).isEmpty)
+        #expect(cache.missingPreviews(afterFailedGroup: group).map(\.tag) == [missing.tag])
+        cache.applyRefreshedImages([missing.tag: capture])
+        #expect(cache.missingPreviews(afterFailedGroup: group).isEmpty)
+        #expect(cache.lruEntryCount == 2)
+    }
+
     @Test("Thousands of window replacements keep only the current menu icons")
     @MainActor
     func repeatedWindowReplacementKeepsOnlyCurrentImages() throws {
