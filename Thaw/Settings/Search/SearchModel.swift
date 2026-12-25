@@ -73,8 +73,10 @@ final class SearchModel {
 
     let fuse = Fuse(threshold: 0.5)
 
-    /// The static search corpus, tokenized once and reused across queries.
-    private let searchItems = SearchIndex.entries.map { SearchItem(entry: $0) }
+    /// Opening Settings needs only the pane list. Resolve and tokenize
+    /// localized entries once, on the first nonempty query in this window.
+    @ObservationIgnored
+    private lazy var searchItems = SearchIndex.entries.map { SearchItem(entry: $0) }
 
     /// Ranks the whole index against query, resolving titles against
     /// bundle. Tests use it, since Bundle.main can't switch localization.

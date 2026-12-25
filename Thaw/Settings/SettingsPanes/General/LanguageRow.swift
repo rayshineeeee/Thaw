@@ -15,6 +15,14 @@ struct LanguageRow: View {
     /// Sentinel for following the system language (no override).
     private static let systemLanguageTag = "system"
 
+    private static let localizations = Bundle.main.localizations.filter { $0 != "Base" }
+
+    /// The shipped languages change only on relaunch. Resolve each name
+    /// once instead of asking Locale again for every sort comparison.
+    private static let choices = localizations
+        .map { (code: $0, name: displayName(forLanguage: $0)) }
+        .sorted { $0.name < $1.name }
+
     /// The app's own language override, kept under the AppleLanguages key that macOS owns.
     private var currentLanguageOverride: String {
         guard let stored = (UserDefaults.standard.array(forKey: "AppleLanguages") as? [String])?.first else {
@@ -26,7 +34,6 @@ struct LanguageRow: View {
 
     /// The bundle localization a stored AppleLanguages value resolves to, or nil when none ships.
     private static func availableLocalization(matching identifier: String) -> String? {
-        let localizations = Bundle.main.localizations.filter { $0 != "Base" }
         if localizations.contains(identifier) {
             return identifier
         }
@@ -39,12 +46,6 @@ struct LanguageRow: View {
     }
 
     var body: some View {
-        let localizations = Bundle.main.localizations
-            .filter { $0 != "Base" }
-            .sorted { lhs, rhs in
-                displayName(forLanguage: lhs) < displayName(forLanguage: rhs)
-            }
-
         IcePicker(
             "App language",
             selection: Binding(
@@ -60,8 +61,8 @@ struct LanguageRow: View {
             )
         ) {
             Text("System Default").tag(Self.systemLanguageTag)
-            ForEach(localizations, id: \.self) { code in
-                Text(displayName(forLanguage: code)).tag(code)
+            ForEach(Self.choices, id: \.code) { choice in
+                Text(choice.name).tag(choice.code)
             }
         }
         .annotation("Use \(Constants.displayName) in a different language than the system. Takes effect after a relaunch.")
@@ -81,7 +82,7 @@ struct LanguageRow: View {
     }
 
     /// The language's own name for itself (endonym), falling back to the code.
-    private func displayName(forLanguage code: String) -> String {
+    private static func displayName(forLanguage code: String) -> String {
         let locale = Locale(identifier: code)
         return locale.localizedString(forIdentifier: code)?.localizedCapitalized ?? code
     }
