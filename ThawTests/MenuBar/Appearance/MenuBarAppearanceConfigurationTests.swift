@@ -28,6 +28,66 @@ struct MenuBarAppearanceConfigurationTests {
             #expect(!config.isDynamic)
         }
 
+        @Test("An unshaped bar leaves no idle overlay for shape-only effects")
+        func hiddenShapeDoesNotNeedPanel() {
+            var config = MenuBarAppearanceConfigurationV2.defaultConfiguration
+            #expect(config.overlayMode() == .none)
+            config.staticConfiguration.hasShadow = true
+            config.staticConfiguration.borderOnMenuBar = true
+            for tint in MenuBarTintKind.allCases where tint != .glass {
+                config.staticConfiguration.tintKind = tint
+                #expect(config.overlayMode() == .none)
+            }
+            config.staticConfiguration.tintKind = .glass
+            #expect(config.overlayMode() == .fixed)
+        }
+
+        @Test("Backgrounds, borders and shadows work independently of the shape")
+        func backgroundNeedsPanel() {
+            var config = MenuBarAppearanceConfigurationV2.defaultConfiguration
+            config.staticConfiguration.tintKind = .noTint
+            for background in MenuBarBackgroundKind.allCases where background != .none {
+                config.staticConfiguration.backgroundKind = background
+                #expect(config.overlayMode() == .fixed)
+            }
+            config.staticConfiguration.backgroundKind = .none
+            config.staticConfiguration.backgroundHasBorder = true
+            #expect(config.overlayMode() == .fixed)
+            config.staticConfiguration.backgroundHasBorder = false
+            config.staticConfiguration.backgroundHasShadow = true
+            #expect(config.overlayMode() == .fixed)
+        }
+
+        @Test("Only the split shape tracks the live application menu and status items")
+        func menuGeometryFollowsShapeChanges() {
+            var config = MenuBarAppearanceConfigurationV2.defaultConfiguration
+            for shape in [MenuBarShapeKind.full, .notch] {
+                config.shapeKind = .split
+                #expect(config.overlayMode() == .split)
+                config.shapeKind = shape
+                #expect(config.overlayMode() == .fixed)
+            }
+            config.shapeKind = .noShape
+            #expect(config.overlayMode() == .none)
+        }
+
+        @Test("A preview or either dynamic background can require an overlay")
+        func previewAndAppearanceChanges() {
+            var config = MenuBarAppearanceConfigurationV2.defaultConfiguration
+            var background = MenuBarAppearancePartialConfiguration.defaultConfiguration
+            background.backgroundKind = .solid
+            config.darkModeConfiguration = background
+            #expect(config.overlayMode() == .none)
+            #expect(config.overlayMode(preview: background) == .fixed)
+            #expect(config.overlayMode() == .none)
+            config.isDynamic = true
+            #expect(config.overlayMode() == .fixed)
+            config.darkModeConfiguration = .defaultConfiguration
+            #expect(config.overlayMode() == .none)
+            config.lightModeConfiguration = background
+            #expect(config.overlayMode() == .fixed)
+        }
+
         // MARK: - Has Rounded Shape Tests
 
         @Test("A configuration with no shape has no rounded shape")

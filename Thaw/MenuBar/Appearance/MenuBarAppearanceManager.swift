@@ -6,7 +6,6 @@
 //  Copyright (Thaw) © 2026 Toni Förster
 //  Licensed under the GNU GPLv3
 
-import AsyncAlgorithms
 import Cocoa
 import Combine
 import Observation
@@ -19,9 +18,6 @@ final class MenuBarAppearanceManager {
     private let diagLog = DiagLog(category: "MenuBarAppearanceManager")
 
     /// The current menu bar appearance configuration.
-    ///
-    /// didSet persists every change; panel reconfiguration is throttled
-    /// separately by configurationPanelObservationTask.
     var configuration = Defaults.DefaultValue.menuBarAppearanceConfigurationV2 {
         didSet {
             do {
@@ -48,22 +44,7 @@ final class MenuBarAppearanceManager {
 
     /// The currently previewed partial configuration.
     var previewConfiguration: MenuBarAppearancePartialConfiguration? {
-        didSet {
-            if let previewConfiguration {
-                let needsPanels = previewConfiguration.hasShadow
-                    || previewConfiguration.borderOnMenuBar
-                    || effectiveConfiguration.shapeKind != .noShape
-                    || previewConfiguration.tintKind != .noTint
-                    || previewConfiguration.backgroundKind != .none
-                if overlayPanels.isEmpty, needsPanels {
-                    configureOverlayPanels(with: effectiveConfiguration, force: true)
-                }
-            } else {
-                if !needsOverlayPanels(for: effectiveConfiguration) {
-                    closeAllOverlayPanels()
-                }
-            }
-        }
+        didSet { updateOverlayPanels() }
     }
 
     /// Whether the system is currently drawing an opaque menu bar because
@@ -91,13 +72,6 @@ final class MenuBarAppearanceManager {
     @ObservationIgnored
     private var cancellables = Set<AnyCancellable>()
 
-    /// Task observing configuration, throttled to 0.1 s (latest value wins),
-    /// that creates or tears down the overlay panels.
-    ///
-    /// _throttle(for:latest:) is not a typo: swift-async-algorithms 1.1.5
-    /// only exposes the throttle under the underscored name.
-    private var configurationPanelObservationTask: Task<Void, Never>?
-
     /// The currently managed menu bar overlay panels.
     private(set) var overlayPanels = Set<MenuBarOverlayPanel>()
 
@@ -108,11 +82,6 @@ final class MenuBarAppearanceManager {
 
     /// The amount to inset the menu bar if called for by the configuration.
     let menuBarInsetAmount: CGFloat = 3.5
-
-    @MainActor
-    deinit {
-        configurationPanelObservationTask?.cancel()
-    }
 
     /// Performs initial setup of the manager.
     func performSetup(with appState: AppState) {
@@ -239,13 +208,7 @@ final class MenuBarAppearanceManager {
             overrides: spaceOverrides,
             activeSpaceKey: activeSpaceOverrideKey()
         )
-        // configurationPanelObservationTask ignores Space changes, so reconcile
-        // panels here or an override that needs them renders nothing.
-        if overlayPanels.isEmpty {
-            configureOverlayPanels(with: effectiveConfiguration)
-        } else if !needsOverlayPanels(for: effectiveConfiguration) {
-            closeAllOverlayPanels()
-        }
+        updateOverlayPanels()
     }
 
     /// Configures the internal observers for the manager.
@@ -260,9 +223,7 @@ final class MenuBarAppearanceManager {
                     return
                 }
                 closeAllOverlayPanels()
-                if Set(overlayPanels.map(\.owningScreen)) != Set(NSScreen.screens) {
-                    configureOverlayPanels(with: effectiveConfiguration)
-                }
+                updateOverlayPanels()
             }
             .store(in: &c)
 
@@ -285,64 +246,16 @@ final class MenuBarAppearanceManager {
             }
             .store(in: &c)
 
-        configurationPanelObservationTask?.cancel()
-        configurationPanelObservationTask = Task { [weak self] in
-            let changes = observedValues { [weak self] in self?.configuration }
-            for await configuration in changes._throttle(for: .milliseconds(100), latest: true) {
-                guard let self else {
-                    return
-                }
-                guard let configuration else {
-                    continue
-                }
-                // The overlay panels may not have been configured yet. Since some of the
-                // properties on the manager might call for them, try to configure now.
-                if overlayPanels.isEmpty {
-                    configureOverlayPanels(with: configuration)
-                } else if !needsOverlayPanels(for: configuration) {
-                    closeAllOverlayPanels()
-                }
-            }
-        }
-
         cancellables = c
     }
 
-    /// Returns a Boolean value that indicates whether a set of overlay panels
-    /// is needed for the given configuration.
-    private func needsOverlayPanels(for configuration: MenuBarAppearanceConfigurationV2) -> Bool {
-        let current = configuration.current
-        if current.hasShadow {
-            return true
-        }
-        if current.borderOnMenuBar {
-            return true
-        }
-        if configuration.shapeKind != .noShape {
-            return true
-        }
-        if current.tintKind != .noTint {
-            return true
-        }
-        if configuration.current.backgroundKind != .none {
-            return true
-        }
-        return false
-    }
-
-    /// Configures the manager's overlay panels, if required by the given configuration.
-    private func configureOverlayPanels(
-        with configuration: MenuBarAppearanceConfigurationV2,
-        force: Bool = false
-    ) {
-        closeAllOverlayPanels()
-
-        guard
-            let appState,
-            force || needsOverlayPanels(for: configuration)
-        else {
+    /// Use the active Space's appearance for both panel creation and teardown.
+    private func updateOverlayPanels() {
+        guard effectiveConfiguration.overlayMode(preview: previewConfiguration) != .none else {
+            if !overlayPanels.isEmpty { closeAllOverlayPanels() }
             return
         }
+        guard let appState, overlayPanels.isEmpty else { return }
 
         var overlayPanels = Set<MenuBarOverlayPanel>()
         for screen in NSScreen.screens {

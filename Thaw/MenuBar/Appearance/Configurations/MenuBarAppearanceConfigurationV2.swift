@@ -24,6 +24,33 @@ nonisolated struct MenuBarAppearanceConfigurationV2: Hashable {
     /// The Thaw Bar's own appearance, honoured only when it opts in.
     var thawBarAppearance: ThawBarAppearance
 
+    /// Only a split shape follows changes to the widths of the app menu and status items.
+    nonisolated enum OverlayMode {
+        case none
+        case fixed
+        case split
+    }
+
+    /// Without a shape, the panel draws only the background and the separate glass view.
+    /// Keep a panel if either dynamic appearance can use it when macOS changes themes.
+    func overlayMode(preview: MenuBarAppearancePartialConfiguration? = nil) -> OverlayMode {
+        switch shapeKind {
+        case .split: return .split
+        case .full, .notch: return .fixed
+        case .noShape: break
+        }
+
+        func drawsBackground(_ appearance: MenuBarAppearancePartialConfiguration) -> Bool {
+            appearance.backgroundKind != .none || appearance.backgroundHasShadow
+                || appearance.backgroundHasBorder || appearance.tintKind == .glass
+        }
+        if let preview, drawsBackground(preview) { return .fixed }
+        if isDynamic {
+            return drawsBackground(lightModeConfiguration) || drawsBackground(darkModeConfiguration) ? .fixed : .none
+        }
+        return drawsBackground(staticConfiguration) ? .fixed : .none
+    }
+
     var hasRoundedShape: Bool {
         switch shapeKind {
         case .noShape: false

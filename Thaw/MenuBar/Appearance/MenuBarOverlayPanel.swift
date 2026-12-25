@@ -86,6 +86,12 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
 
+    private var splitShapeCancellables = Set<AnyCancellable>()
+
+    fileprivate var tracksMenuGeometry: Bool {
+        !splitShapeCancellables.isEmpty
+    }
+
     /// Task observing menuBarManager.isMenuBarHiddenBySystem.
     private var menuBarManagerObservationTask: Task<Void, Never>?
 
@@ -148,19 +154,16 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
         alphaValue = isHidden ? 0 : 1
     }
 
-    private func configureCancellables() {
-        var c = Set<AnyCancellable>()
-
-        // Show the panel on the active space.
-        NSWorkspace.shared.notificationCenter
-            .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
-            .debounce(for: 0.1, scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.isMissionControlActive = false
-                self?.needsShow = true
-                self?.schedulePostSwitchConfirmation()
-            }
-            .store(in: &c)
+    /// Only the split shape uses menu geometry. Stop the global click monitor and
+    /// the Accessibility queries when a Space or settings change selects another shape.
+    private func setMenuGeometryTracking(_ enabled: Bool) {
+        guard enabled != tracksMenuGeometry else { return }
+        guard enabled else {
+            splitShapeCancellables.removeAll()
+            updateTaskContext.cancelTask(for: .applicationMenuFrame)
+            applicationMenuFrame = nil
+            return
+        }
 
         // Update application menu frame when the menu bar owning or frontmost app changes.
         Publishers.Merge(
@@ -208,7 +211,7 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
                 }
             }
         }
-        .store(in: &c)
+        .store(in: &splitShapeCancellables)
 
         // Special cases for when the user drags an app onto or clicks into another space.
         Publishers.Merge(
@@ -223,7 +226,24 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
         .sink { [weak self] in
             self?.insertUpdateFlag(.applicationMenuFrame)
         }
-        .store(in: &c)
+        .store(in: &splitShapeCancellables)
+
+        if isVisible { insertUpdateFlag(.applicationMenuFrame) }
+    }
+
+    private func configureCancellables() {
+        var c = Set<AnyCancellable>()
+
+        // Show the panel on the active space.
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+            .debounce(for: 0.1, scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.isMissionControlActive = false
+                self?.needsShow = true
+                self?.schedulePostSwitchConfirmation()
+            }
+            .store(in: &c)
 
         Timer.publish(every: 60, tolerance: 10, on: .main, in: .default)
             .autoconnect()
@@ -291,8 +311,9 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
             // the window level on Space change.
             appearanceConfigurationObservationTask = Task { [weak self, weak appState] in
                 let changes = observedValues { appState?.appearanceManager.effectiveConfiguration }
-                for await _ in changes {
-                    guard let self else { return }
+                for await configuration in changes {
+                    guard let self, let configuration else { return }
+                    self.setMenuGeometryTracking(configuration.overlayMode() == .split)
                     self.updateWindowLevel()
                 }
             }
@@ -311,7 +332,8 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
     }
 
     /// Inserts the given update flag into the panel's current list of update flags.
-    func insertUpdateFlag(_ flag: UpdateFlag) {
+    private func insertUpdateFlag(_ flag: UpdateFlag) {
+        guard tracksMenuGeometry else { return }
         updateFlags.insert(flag)
     }
 
@@ -411,7 +433,7 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
         setFrame(newFrame, display: true)
         orderFrontRegardless()
 
-        updateFlags = [.applicationMenuFrame]
+        insertUpdateFlag(.applicationMenuFrame)
 
         if !appState.menuBarManager.isMenuBarHiddenBySystem {
             alphaValue = 1
@@ -552,6 +574,7 @@ final class MenuBarOverlayPanel: NSPanel, @unchecked Sendable {
         appearanceConfigurationObservationTask = nil
         missionControlObservationTask?.cancel()
         missionControlObservationTask = nil
+        splitShapeCancellables.removeAll()
         cancellables.removeAll()
         cleanupReferences()
         contentView = nil
@@ -770,8 +793,9 @@ private final class MenuBarOverlayPanelContentView: NSView {
                     section.controlItem.$onScreenFrame
                         .receive(on: DispatchQueue.main)
                         .sink { [weak self] _ in
-                            self?.updateCachedItemWindows()
-                            self?.needsDisplay = true
+                            guard let self, self.overlayPanel?.tracksMenuGeometry == true else { return }
+                            self.updateCachedItemWindows()
+                            self.needsDisplay = true
                         }
                         .store(in: &c)
                 }
@@ -785,8 +809,12 @@ private final class MenuBarOverlayPanelContentView: NSView {
             // after an app switch never draws a stray trailing shape.
             overlayPanel.$applicationMenuFrame
                 .sink { [weak self] _ in
-                    guard let self, let screen = self.overlayPanel?.owningScreen else { return }
-                    self.scheduleItemWindowsConfirmation(for: screen)
+                    guard let self, let panel = self.overlayPanel else { return }
+                    if panel.tracksMenuGeometry {
+                        self.scheduleItemWindowsConfirmation(for: panel.owningScreen)
+                    } else {
+                        self.updateCachedItemWindows()
+                    }
                 }
                 .store(in: &c)
         }
@@ -816,12 +844,12 @@ private final class MenuBarOverlayPanelContentView: NSView {
     private func updateCachedItemWindows() {
         itemWindowsConfirmTask?.cancel()
         itemWindowsConfirmTask = nil
-        guard let screen = overlayPanel?.owningScreen else {
+        guard let panel = overlayPanel, panel.tracksMenuGeometry else {
             cachedItemWindows = []
             return
         }
         cachedItemWindows = MenuBarItem.getMenuBarItemWindows(
-            on: screen.displayID,
+            on: panel.owningScreen.displayID,
             option: .onScreen
         )
     }
@@ -1361,8 +1389,8 @@ private final class MenuBarOverlayPanelContentView: NSView {
             }
 
             tintGlassView.isHidden = false
-        } else if tintGlassView.superview != nil {
-            tintGlassView.isHidden = true
+        } else if let tintGlassStorage, tintGlassStorage.superview != nil {
+            tintGlassStorage.isHidden = true
             tintGlassBorderLayer.isHidden = true
         }
     }

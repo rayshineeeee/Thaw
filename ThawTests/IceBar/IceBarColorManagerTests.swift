@@ -9,6 +9,32 @@ import CoreGraphics
 import Testing
 @testable import Thaw
 
+@Suite("Thaw Bar opening color capture")
+@MainActor
+struct IceBarOpeningColorTests {
+    @Test("Show, visibility and screen callbacks claim one opening capture")
+    func duplicateNotifications() {
+        let manager = IceBarColorManager()
+        defer { manager.stopSampling() }
+        #expect(manager.beginSampling(displayID: 1))
+        #expect(!manager.beginSampling(displayID: 1))
+        #expect(!manager.beginSampling(displayID: 1))
+    }
+
+    @Test("Reopening and moving between displays each get a fresh color sample")
+    func reopeningAndChangingScreen() {
+        let manager = IceBarColorManager()
+        defer { manager.stopSampling() }
+        #expect(manager.beginSampling(displayID: 1))
+        manager.stopSampling()
+        #expect(manager.beginSampling(displayID: 1))
+        #expect(manager.beginSampling(displayID: 2))
+        #expect(manager.lastDisplayID == 2)
+        #expect(!manager.beginSampling(displayID: 2))
+        #expect(manager.beginSampling(displayID: 1))
+    }
+}
+
 /// Covers IceBarColorManager.colorSamplePercentage(frame:screenFrame:).
 ///
 /// The math divides by the screen width inset by half the bar width on each

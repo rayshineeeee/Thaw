@@ -27,10 +27,6 @@ final class IceBarPanel: NSPanel {
     /// when the user clicks an inactive screen's menu bar.
     private var lastShowTimestamp: Date?
 
-    /// Display the Thaw Bar was last shown on. Cross-screen opens must drop
-    /// the previous screen's icon captures (light/dark tint is baked in).
-    private var lastShownDisplayID: CGDirectDisplayID?
-
     private var cancellables = Set<AnyCancellable>()
 
     /// Background cache task started when the panel is shown.
@@ -219,18 +215,17 @@ final class IceBarPanel: NSPanel {
         // Light/dark tint is baked into captures. Restore this display's
         // snapshot, or clear the other display's icons and recapture in the
         // background.
-        let switchedDisplay = lastShownDisplayID.map { $0 != screen.displayID } ?? false
+        let lastShownDisplayID = colorManager.lastDisplayID
         let needsBackgroundRecapture = appState.imageCache.prepareImagesForThawBar(
             displayID: screen.displayID,
             section: section
         )
-        if switchedDisplay {
-            colorManager.invalidateColorInfo()
+        if let lastShownDisplayID, lastShownDisplayID != screen.displayID {
             diagLog.notice(
-                "show: display \(self.lastShownDisplayID.map(String.init) ?? "nil") → \(screen.displayID); warmCache=\(!needsBackgroundRecapture)"
+                "show: display \(lastShownDisplayID) → \(screen.displayID); warmCache=\(!needsBackgroundRecapture)"
             )
         }
-        lastShownDisplayID = screen.displayID
+        colorManager.startSampling(on: screen)
 
         // Never defer orderFront: currentSection without a visible panel
         // makes a second click call hide() instead of show().
@@ -244,20 +239,13 @@ final class IceBarPanel: NSPanel {
         )
 
         updateOrigin(for: screen)
-
-        // After updating the origin, before showing.
-        colorManager.updateAllProperties(with: frame, screen: screen)
-
         orderFrontRegardless()
 
-        let panelFrame = frame
         let targetDisplayID = screen.displayID
         cacheTask?.cancel()
-        cacheTask = Task { [weak appState, weak colorManager] in
+        cacheTask = Task { [weak appState] in
             defer { openingCapture.isPending = false }
-            guard let appState else { return }
-
-            await colorManager?.refresh(with: panelFrame, screen: screen)
+            guard let appState, !Task.isCancelled else { return }
 
             await appState.itemManager.rehideTemporarilyShownItems(force: true)
             guard !Task.isCancelled else { return }
@@ -290,6 +278,7 @@ final class IceBarPanel: NSPanel {
         CustomTooltipPanel.sharedIfCreated?.dismiss()
         cacheTask?.cancel()
         cacheTask = nil
+        colorManager.stopSampling()
         contentView = nil
         orderOut(nil)
         super.close()
