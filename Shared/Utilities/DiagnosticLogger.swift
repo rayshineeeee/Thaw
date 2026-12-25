@@ -715,18 +715,27 @@ nonisolated extension DiagnosticLogger {
 /// private let log = DiagLog(category: "MenuBarItemManager")
 /// log.debug("something happened")
 nonisolated struct DiagLog {
-    private let osLogger: Logger
+    private let log: OSLog
     private let category: String
 
-    init(category: String) {
-        self.osLogger = Logger(
+    /// Logger.isEnabled is only available from macOS 26.4. Keep the underlying
+    /// log so older systems can check the same destination before formatting.
+    private var osLogger: Logger { Logger(log) }
+
+    init(category: String, log: OSLog? = nil) {
+        self.log = log ?? OSLog(
             subsystem: Bundle.main.bundleIdentifier ?? "com.stonerl.Thaw",
             category: category
         )
         self.category = category
     }
 
+    var isDebugEnabled: Bool {
+        log.isEnabled(type: .debug) || DiagnosticLogger.shared.isEnabled
+    }
+
     func debug(_ message: @autoclosure () -> String) {
+        guard isDebugEnabled else { return }
         let msg = message()
         osLogger.debug("\(msg, privacy: .public)")
         DiagnosticLogger.shared.log(level: .debug, category: category, message: msg)

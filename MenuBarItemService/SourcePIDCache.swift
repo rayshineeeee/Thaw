@@ -760,17 +760,13 @@ actor SourcePIDCache {
         // are more than 1pt off the CG bounds (HiDPI, multi-display, coordinates).
         // Re-walking AX is expensive, so it runs at most once per interval per set.
         var shouldDumpUnresolvedDiagnostics = false
-        if !unresolvedWindows.isEmpty {
-            let unresolvedSnapshot = unresolvedWindows
+        if !unresolvedWindows.isEmpty, SourcePIDCache.diagLog.isDebugEnabled {
             shouldDumpUnresolvedDiagnostics = lastUnresolvedDiagDump.withLock { last in
-                if let last {
-                    return last.windowIDs != unresolvedSnapshot
-                        || ContinuousClock.now >= last.at + Self.unresolvedDiagDumpInterval
+                if let last, last.windowIDs == unresolvedSnapshot, now < last.at + Self.unresolvedDiagDumpInterval {
+                    return false
                 }
+                last = (unresolvedSnapshot, now)
                 return true
-            }
-            if shouldDumpUnresolvedDiagnostics {
-                lastUnresolvedDiagDump.withLock { $0 = (unresolvedSnapshot, ContinuousClock.now) }
             }
         }
         if shouldDumpUnresolvedDiagnostics {
@@ -792,28 +788,29 @@ actor SourcePIDCache {
                 }
             }
 
-            let unresolvedWindowInfos = allWindows.filter { unresolvedWindows.contains($0.windowID) }
-            for window in unresolvedWindowInfos {
+            // Compare every window against the same frames. Reading them via AX
+            // for each unresolved window would block all scans behind this one.
+            let bars = apps.compactMap { app in
+                autoreleasepool { Self.diagnosticSnapshot(for: app) }
+            }
+            for window in allWindows where unresolvedWindows.contains(window.windowID) {
                 let target = window.bounds.center
                 // Collect every extras-bar child, not just the closest, so the log
                 // shows competing candidates within the match radius.
                 var candidates: [(distance: CGFloat, label: String, frame: CGRect, enabled: Bool?)] = []
-                for app in apps {
-                    guard let bar = app.getOrCreateExtrasMenuBar() else { continue }
-                    let label = app.bundleIdentifier ?? app.localizedName ?? "pid=\(app.processIdentifier)"
-                    for child in AXHelpers.children(for: bar) {
-                        guard let frame = AXHelpers.frame(for: child) else { continue }
-                        candidates.append((frame.center.distance(to: target), label, frame, AXHelpers.enabledAttribute(child)))
+                for bar in bars {
+                    for child in bar.children {
+                        candidates.append((child.frame.center.distance(to: target), bar.label, child.frame, child.enabled))
                     }
                 }
-                let nearest = candidates.sorted { $0.distance < $1.distance }
-                let best = nearest.first
+                candidates.sort { $0.distance < $1.distance }
+                let best = candidates.first
                 let cgOwner = window.owningApplication.map { app in
                     "\(app.bundleIdentifier ?? app.localizedName ?? "?"):pid=\(app.processIdentifier)"
                 } ?? "nil"
                 // closestAXEnabled tells a missing AXEnabled (nil) from an explicitly
                 // disabled child.
-                let nearestDesc = nearest.prefix(3).map {
+                let nearestDesc = candidates.prefix(3).map {
                     "\($0.label)@\(String(format: "%.1f", $0.distance))(enabled=\($0.enabled.map { "\($0)" } ?? "nil"))"
                 }.joined(separator: ", ")
                 SourcePIDCache.diagLog.debug(
@@ -821,23 +818,39 @@ actor SourcePIDCache {
                 )
             }
 
-            for app in apps {
-                guard let bar = app.getOrCreateExtrasMenuBar() else { continue }
-                let children = AXHelpers.children(for: bar)
-                // Raw enabled value per child (nil = attribute absent).
-                let childDescs = children.compactMap { child -> String? in
-                    guard let frame = AXHelpers.frame(for: child) else { return nil }
-                    let enabled = AXHelpers.enabledAttribute(child).map { "\($0)" } ?? "nil"
+            for bar in bars {
+                let childDescs = bar.children.map { child in
+                    let frame = child.frame
+                    let enabled = child.enabled.map { "\($0)" } ?? "nil"
                     return "(x=\(frame.minX),y=\(frame.minY),w=\(frame.width),h=\(frame.height),enabled=\(enabled))"
                 }
-                guard !childDescs.isEmpty else { continue }
-                let label = app.bundleIdentifier ?? app.localizedName ?? "pid=\(app.processIdentifier)"
                 SourcePIDCache.diagLog.debug(
-                    "SourcePIDCache diag app=\(label) extrasBar children=\(children.count) frames=\(childDescs.joined(separator: " "))"
+                    "SourcePIDCache diag app=\(bar.label) extrasBar children=\(bar.childCount) frames=\(childDescs.joined(separator: " "))"
                 )
             }
         }
 
         return finalPID
+    }
+
+    private struct DiagnosticSnapshot {
+        let label: String
+        let childCount: Int
+        let children: [(frame: CGRect, enabled: Bool?)]
+    }
+
+    private static nonisolated func diagnosticSnapshot(for app: CachedApplication) -> DiagnosticSnapshot? {
+        guard let bar = app.getOrCreateExtrasMenuBar() else { return nil }
+        let children = AXHelpers.children(for: bar)
+        let frames = children.compactMap { child -> (CGRect, Bool?)? in
+            guard let frame = AXHelpers.frame(for: child) else { return nil }
+            return (frame, AXHelpers.enabledAttribute(child))
+        }
+        guard !frames.isEmpty else { return nil }
+        return DiagnosticSnapshot(
+            label: app.bundleIdentifier ?? app.localizedName ?? "pid=\(app.processIdentifier)",
+            childCount: children.count,
+            children: frames
+        )
     }
 }

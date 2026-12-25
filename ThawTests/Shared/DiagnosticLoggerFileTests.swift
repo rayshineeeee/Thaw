@@ -6,6 +6,7 @@
 //  Licensed under the GNU GPLv3
 
 import Foundation
+import OSLog
 import Testing
 @testable import Thaw
 
@@ -22,6 +23,35 @@ import Testing
 /// containment, not exact contents.
 @Suite("Diagnostic logger file handling", .serialized)
 struct DiagnosticLoggerFileTests {
+    @Test("Debug messages are evaluated only while a destination is listening")
+    func debugMessagesFollowFileLogging() async throws {
+        try await withTemporaryLogDirectory { tmp in
+            let log = DiagLog(category: "FileTests", log: .disabled)
+            let marker = UUID().uuidString
+            var evaluations = 0
+            func message() -> String {
+                evaluations += 1
+                return marker
+            }
+
+            #expect(!log.isDebugEnabled)
+            log.debug(message())
+            #expect(evaluations == 0)
+
+            let file = tmp.appendingPathComponent("debug.log")
+            try #require(DiagnosticLogger.shared.attachToFile(at: file))
+            #expect(log.isDebugEnabled)
+            log.debug(message())
+            #expect(evaluations == 1)
+
+            DiagnosticLogger.shared.isEnabled = false
+            #expect(!log.isDebugEnabled)
+            log.debug(message())
+            #expect(evaluations == 1)
+            #expect(occurrences(of: marker, in: contents(of: file)) == 1)
+        }
+    }
+
     // MARK: Attaching
 
     @Test("Attaching creates any missing directories and opens the file")

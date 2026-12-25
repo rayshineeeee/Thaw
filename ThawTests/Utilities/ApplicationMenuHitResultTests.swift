@@ -90,3 +90,63 @@ struct ApplicationMenuHitResultTests {
         ) == false)
     }
 }
+
+@Suite("Menu bar input filters")
+struct MenuBarInputFilterTests {
+    @Test("Clicks outside the menu bar or inside the notch avoid Window Server queries")
+    func geometryBeforeVisibility() {
+        var notchChecks = 0
+        var visibilityChecks = 0
+        func inNotch() -> Bool {
+            notchChecks += 1
+            return true
+        }
+        func visible() -> Bool {
+            visibilityChecks += 1
+            return true
+        }
+
+        for inMenuBar in [false, true] {
+            let hit = HIDEventManager.shouldHitTestEmptySpace(
+                inMenuBar: inMenuBar,
+                inNotch: inNotch(),
+                requireVisibleItems: true,
+                hasVisibleItems: visible()
+            )
+            #expect(!hit)
+        }
+        #expect(notchChecks == 1)
+        #expect(visibilityChecks == 0)
+    }
+
+    @Test("Only clicks require visible items when the pointer is in the menu bar")
+    func fullscreenMenuVisibility() {
+        var visibilityChecks = 0
+        func visible(_ value: Bool) -> Bool {
+            visibilityChecks += 1
+            return value
+        }
+
+        for requireVisible in [true, false] {
+            for isVisible in [true, false] {
+                let hit = HIDEventManager.shouldHitTestEmptySpace(
+                    inMenuBar: true,
+                    inNotch: false,
+                    requireVisibleItems: requireVisible,
+                    hasVisibleItems: visible(isVisible)
+                )
+                #expect(hit == (!requireVisible || isVisible))
+            }
+        }
+        #expect(visibilityChecks == 2)
+    }
+
+    @Test("Scroll actions preserve the signed average and strict thresholds")
+    func scrollThresholds() {
+        #expect(HIDEventManager.scrollAction(deltaX: 7, deltaY: 3) == nil)
+        #expect(HIDEventManager.scrollAction(deltaX: -10, deltaY: 0) == nil)
+        #expect(HIDEventManager.scrollAction(deltaX: -20, deltaY: 20) == nil)
+        #expect(HIDEventManager.scrollAction(deltaX: 0, deltaY: 10.1) == .show)
+        #expect(HIDEventManager.scrollAction(deltaX: -6, deltaY: -5) == .hide)
+    }
+}

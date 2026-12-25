@@ -79,7 +79,7 @@ final class HIDEventManager {
 
     /// The currently pending hover action, used to avoid restarting the same
     /// delay window on every small mouse move inside the same region.
-    private var pendingHoverAction: HoverAction?
+    private var pendingHoverAction: SectionAction?
 
     /// The pending task that clears the temporary show-on-click guard.
     private var clickTask: Task<Void, Never>?
@@ -116,7 +116,7 @@ final class HIDEventManager {
     /// The number of times the manager has been told to stop.
     private var disableCount = 0
 
-    private enum HoverAction {
+    nonisolated enum SectionAction {
         case show
         case hide
     }
@@ -252,12 +252,8 @@ final class HIDEventManager {
     private(set) lazy var mouseDraggedMonitor = EventMonitor.universal(
         for: .leftMouseDragged
     ) { [weak self] event in
-        if let self, isEnabled, let appState, let screen = bestScreen(appState: appState) {
-            handleMenuBarItemDragStart(
-                with: event,
-                appState: appState,
-                screen: screen
-            )
+        if let self, isEnabled, let appState {
+            handleMenuBarItemDragStart(with: event, appState: appState)
         }
         return event
     }
@@ -347,8 +343,8 @@ final class HIDEventManager {
     private(set) lazy var scrollWheelMonitor = EventMonitor.universal(
         for: .scrollWheel
     ) { [weak self] event in
-        if let self, isEnabled, let appState, let screen = bestScreen(appState: appState) {
-            handleShowOnScroll(with: event, appState: appState, screen: screen)
+        if let self, isEnabled, let appState {
+            handleShowOnScroll(with: event, appState: appState)
         }
         return event
     }
@@ -789,15 +785,7 @@ extension HIDEventManager {
             return
         }
 
-        // Suppress show-on-click when no status items are on screen: a fullscreen
-        // app's auto-hidden menu bar. currentSystemPresentationOptions is per-app
-        // and can't see another app's fullscreen state.
-        if !screen.isSystemMenuBarVisible() {
-            Self.diagLog.debug("handleShowOnClick: suppressing, no menu bar items on-screen for active space")
-            return
-        }
-
-        guard isMouseInsideEmptyMenuBarSpace(appState: appState, screen: screen) else {
+        guard isMouseInsideEmptyMenuBarSpace(appState: appState, screen: screen, requireVisibleItems: true) else {
             return
         }
 
@@ -1080,21 +1068,9 @@ extension HIDEventManager {
     ) {
         pendingSecondaryContextMenuTask = Task { [weak self] in
             guard let self else { return }
-            // Suppress when no menu bar items are rendered on-screen for the
-            // active space. Catches phantom right-clicks landing in the menu bar
-            // y-band while a fullscreen app has auto-hidden the menu bar; the
-            // event still passes through to the underlying app so its native
-            // context menu can appear normally.
-            if !screen.isSystemMenuBarVisible() {
-                Self.diagLog.debug("handleSecondaryContextMenu: suppressing, no menu bar items on-screen for active space")
-                return
-            }
             guard
                 appState.settings.advanced.enableSecondaryContextMenu,
-                isMouseInsideEmptyMenuBarSpace(
-                    appState: appState,
-                    screen: screen
-                ),
+                isMouseInsideEmptyMenuBarSpace(appState: appState, screen: screen, requireVisibleItems: true),
                 let mouseLocation = MouseHelpers.locationAppKit
             else {
                 return
@@ -1291,14 +1267,11 @@ extension HIDEventManager {
 
     // MARK: Handle Menu Bar Item Drag Start
 
-    private func handleMenuBarItemDragStart(
-        with event: NSEvent,
-        appState: AppState,
-        screen: NSScreen
-    ) {
+    private func handleMenuBarItemDragStart(with event: NSEvent, appState: AppState) {
         guard
             !isDraggingMenuBarItem,
             event.modifierFlags.contains(.command),
+            let screen = bestScreen(appState: appState),
             isMouseInsideMenuBarItem(appState: appState, screen: screen)
         else {
             return
@@ -1481,21 +1454,21 @@ extension HIDEventManager {
 
     // MARK: Handle Show On Scroll
 
-    private func handleShowOnScroll(
-        with event: NSEvent,
-        appState: AppState,
-        screen: NSScreen
-    ) {
-        // isMouseInsideEmptyMenuBarSpace excludes the Thaw icon, but
-        // scrolling on the icon must reveal too. (#1073)
-        let overEmptyMenuBarSpace = isMouseInsideEmptyMenuBarSpace(
-            appState: appState,
-            screen: screen
-        )
-        let overThawIcon = isMouseInsideIceIcon(appState: appState)
+    static nonisolated func scrollAction(deltaX: CGFloat, deltaY: CGFloat) -> SectionAction? {
+        let averageDelta = (deltaX + deltaY) / 2
+        if averageDelta > 5 { return .show }
+        if averageDelta < -5 { return .hide }
+        return nil
+    }
+
+    private func handleShowOnScroll(with event: NSEvent, appState: AppState) {
+        // Ignore minor scroll events before asking the Window Server for the active display.
+        // Scrolling on the icon must reveal too, even though it isn't empty space (#1073).
         guard
             appState.settings.general.showOnScroll,
-            overEmptyMenuBarSpace || overThawIcon,
+            let action = Self.scrollAction(deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY),
+            let screen = bestScreen(appState: appState),
+            isMouseInsideIceIcon(appState: appState) || isMouseInsideEmptyMenuBarSpace(appState: appState, screen: screen),
             !isCursorOverForeignWidgetUIElement(),
             let hiddenSection = appState.menuBarManager.section(
                 withName: .hidden
@@ -1504,12 +1477,9 @@ extension HIDEventManager {
             return
         }
 
-        let averageDelta = (event.scrollingDeltaX + event.scrollingDeltaY) / 2
-
-        if averageDelta > 5 {
-            hiddenSection.show()
-        } else if averageDelta < -5 {
-            hiddenSection.hide()
+        switch action {
+        case .show: hiddenSection.show()
+        case .hide: hiddenSection.hide()
         }
     }
 }
@@ -1530,11 +1500,7 @@ extension HIDEventManager {
 
     /// Shows a tooltip for the menu bar item under the cursor, if enabled.
     private func handleMenuBarTooltip(appState: AppState, screen: NSScreen) {
-        guard ScreenCapture.cachedCheckPermissions() else {
-            return
-        }
-
-        guard appState.settings.advanced.showMenuBarTooltips else {
+        guard appState.settings.advanced.showMenuBarTooltips, ScreenCapture.cachedCheckPermissions() else {
             return
         }
 
@@ -1727,16 +1693,26 @@ extension HIDEventManager {
         return frameOfNotch.contains(mouseLocation)
     }
 
+    /// Clicks must ignore a fullscreen app's auto-hidden menu bar. Enumerate
+    /// windows only after the cursor passes the screen and notch checks.
+    static nonisolated func shouldHitTestEmptySpace(
+        inMenuBar: Bool,
+        inNotch: @autoclosure () -> Bool,
+        requireVisibleItems: Bool,
+        hasVisibleItems: @autoclosure () -> Bool
+    ) -> Bool {
+        inMenuBar && !inNotch() && (!requireVisibleItems || hasVisibleItems())
+    }
+
     /// A Boolean value that indicates whether the mouse pointer is within
     /// the bounds of an empty space in the menu bar.
-    func isMouseInsideEmptyMenuBarSpace(appState: AppState, screen: NSScreen)
-        -> Bool
-    {
-        // Perform cheap geometric checks first.
-        guard
-            isMouseInsideMenuBar(appState: appState, screen: screen),
-            !isMouseInsideNotch(appState: appState, screen: screen)
-        else {
+    func isMouseInsideEmptyMenuBarSpace(appState: AppState, screen: NSScreen, requireVisibleItems: Bool = false) -> Bool {
+        guard Self.shouldHitTestEmptySpace(
+            inMenuBar: isMouseInsideMenuBar(appState: appState, screen: screen),
+            inNotch: isMouseInsideNotch(appState: appState, screen: screen),
+            requireVisibleItems: requireVisibleItems,
+            hasVisibleItems: screen.isSystemMenuBarVisible()
+        ) else {
             return false
         }
 
