@@ -27,6 +27,9 @@ the items under New and Fixed.
 ### Fixed
 
 - **Thaw uses less memory at login and after repeated layout changes.** Closed editors release their observers and background launches no longer build the Settings and Permissions windows.
+- **Old menu bar icons no longer accumulate when apps relaunch.** The layout editor also updates a whole row together when several icons change size.
+- **Thaw does less work in the background.** It starts the capture helper on demand, stops monitoring absent items and skips invisible appearance effects.
+- **Notifications and slow device checks no longer pile up.** Thaw keeps the latest change while a check is in progress.
 - **Double-clicking empty menu bar space shows Always Hidden items while Hidden ones are already open,** instead of closing them and bringing the app's menus back.
 - **Thaw no longer takes the pointer to move the Clock** when it mistakes it for another app's item, which always ended with a message that the app took too long.
 
