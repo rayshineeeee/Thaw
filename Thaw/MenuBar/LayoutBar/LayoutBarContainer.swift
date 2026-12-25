@@ -65,14 +65,16 @@ final class LayoutBarContainer: NSView {
 
     private var cancellables = Set<AnyCancellable>()
 
-    private var enableAlwaysHiddenSectionObservationTask: Task<Void, Never>?
+    private var imageObservationTask: Task<Void, Never>?
+    private var iconStyleObservationTask: Task<Void, Never>?
 
     private var averageColorInfoObservationTask: Task<Void, Never>?
 
     private var itemCacheObservationTask: Task<Void, Never>?
 
     deinit {
-        enableAlwaysHiddenSectionObservationTask?.cancel()
+        imageObservationTask?.cancel()
+        iconStyleObservationTask?.cancel()
         averageColorInfoObservationTask?.cancel()
         itemCacheObservationTask?.cancel()
     }
@@ -99,25 +101,42 @@ final class LayoutBarContainer: NSView {
 
         if let appState {
             let itemManager = appState.itemManager
+            let advancedSettings = appState.settings.advanced
             itemCacheObservationTask = Task { [weak self] in
                 let changes = observedValues {
-                    (itemManager.itemCache, itemManager.newItemsPlacement)
+                    _ = advancedSettings.enableAlwaysHiddenSection
+                    _ = itemManager.newItemsPlacement
+                    return itemManager.itemCache
                 }
-                for await (cache, _) in changes {
-                    guard let self else {
-                        return
-                    }
+                for await cache in changes {
+                    guard let self else { return }
                     setArrangedViews(items: cache.managedItems(for: section))
                 }
             }
 
-            // @Observable, so observed separately from the Combine chain.
-            let advancedSettings = appState.settings.advanced
-            enableAlwaysHiddenSectionObservationTask = Task { [weak self] in
-                let changes = observedValues { advancedSettings.enableAlwaysHiddenSection }
+            // These properties publish for the whole row. Observe them once
+            // regardless of the number of items, without buffering snapshots.
+            let cache = appState.imageCache
+            imageObservationTask = Task { [weak self] in
+                let changes = observedValues { _ = cache.images }
                 for await _ in changes {
                     guard let self else { return }
-                    setArrangedViews(items: itemManager.itemCache.managedItems(for: section))
+                    refreshThumbnails(from: cache.images)
+                }
+            }
+
+            let triggers = appState.settings.triggers
+            iconStyleObservationTask = Task { [weak self] in
+                let changes = observedValues {
+                    _ = advancedSettings.alwaysUseAppIconForMenuBarItems
+                    _ = triggers.controlledIdentifiers
+                }
+                for await _ in changes {
+                    guard let self else { return }
+                    // Both settings affect drawing, not the size of the capture.
+                    for case let view as LayoutBarItemView in arrangedViews {
+                        view.needsDisplay = true
+                    }
                 }
             }
 
@@ -173,11 +192,18 @@ final class LayoutBarContainer: NSView {
         }
     }
 
-    /// Avoids subscribing the whole container to every image cache update.
-    func itemPreferredSizeDidChange(_ itemView: LayoutBarArrangedView) {
-        guard arrangedViews.contains(itemView) else {
-            return
+    /// Apply the entire capture before positioning any neighbors. A single
+    /// capture can resize every item when switching displays.
+    private func refreshThumbnails(from images: [MenuBarItemTag: MenuBarItemImageCache.CapturedImage]) {
+        guard canSetArrangedViews else { return }
+        var resized = false
+        for case let view as LayoutBarItemView in arrangedViews {
+            let image = MenuBarItemImageCache.image(for: view.item.tag, in: images)
+            if view.updateCachedImage(image) {
+                resized = true
+            }
         }
+        guard resized else { return }
         shouldAnimateNextLayoutPass = false
         layoutArrangedViews()
     }
@@ -192,13 +218,12 @@ final class LayoutBarContainer: NSView {
             shouldAnimateNextLayoutPass = true
         }
 
-        let oldViews = oldViews ?? arrangedViews
-
-        for view in oldViews where !arrangedViews.contains(view) {
-            // Never detach a view another container now owns.
-            guard view.superview === self else { continue }
-            view.removeFromSuperview()
-            view.hasContainer = false
+        if let oldViews {
+            let retained = Set(arrangedViews.map(ObjectIdentifier.init))
+            for view in oldViews where view.superview === self && !retained.contains(ObjectIdentifier(view)) {
+                view.removeFromSuperview()
+                view.hasContainer = false
+            }
         }
 
         var previous: NSView?
@@ -208,7 +233,7 @@ final class LayoutBarContainer: NSView {
             .max() ?? 0
 
         for var view in arrangedViews {
-            if subviews.contains(view) {
+            if view.superview === self {
                 if shouldAnimateNextLayoutPass {
                     view = view.animator()
                 }
@@ -243,17 +268,15 @@ final class LayoutBarContainer: NSView {
             arrangedViews.removeAll()
             return
         }
-        // Thumbnail refreshes below can reset this flag via a size-only
-        // layout.
-        let shouldAnimateReconciledLayout = shouldAnimateNextLayoutPass
+        var existingByWindow = [CGWindowID: LayoutBarItemView]()
+        for case let view as LayoutBarItemView in arrangedViews {
+            existingByWindow[view.item.windowID] = view
+        }
         var newViews = [LayoutBarArrangedView]()
         let itemIdentifiers = items.map(\.uniqueIdentifier)
         let badgeIndex = appState.itemManager.newItemsBadgeIndex(in: section, itemIdentifiers: itemIdentifiers)
         for item in items {
-            if let existingView = arrangedViews.lazy
-                .compactMap({ $0 as? LayoutBarItemView })
-                .first(where: { Self.canReuseItemView(representing: $0.item, for: item) })
-            {
+            if let existingView = existingByWindow.removeValue(forKey: item.windowID), Self.canReuseItemView(representing: existingView.item, for: item) {
                 // Keep the last stable thumbnail; a capture taken while frozen
                 // may be a transient crop from the system move.
                 newViews.append(existingView)
@@ -275,7 +298,6 @@ final class LayoutBarContainer: NSView {
             shouldAnimateNextLayoutPass = true
             return
         }
-        shouldAnimateNextLayoutPass = shouldAnimateReconciledLayout
         arrangedViews = newViews
     }
 

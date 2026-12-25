@@ -7,7 +7,6 @@
 //  Licensed under the GNU GPLv3
 
 import Cocoa
-import Combine
 
 // MARK: - LayoutBarItemView
 
@@ -30,25 +29,9 @@ final class LayoutBarItemView: LayoutBarArrangedView {
 
     private weak var appState: AppState?
 
-    private var cancellables = Set<AnyCancellable>()
-
     /// AppKit normally eats mouse-up once a drag starts; this keeps the click
     /// action safe if one gets through anyway.
     private var didBeginDraggingForCurrentClick = false
-
-    /// Observes appState.imageCache.images.
-    private var imageObservationTask: Task<Void, Never>?
-
-    /// Observes trigger ownership. Views rebuild only on cache changes, so a
-    /// trigger toggled while the editor is open would otherwise go stale.
-    private var triggerObservationTask: Task<Void, Never>?
-
-    @MainActor
-    deinit {
-        imageObservationTask?.cancel()
-        triggerObservationTask?.cancel()
-        appIconPreferenceObservationTask?.cancel()
-    }
 
     let item: MenuBarItem
 
@@ -63,24 +46,10 @@ final class LayoutBarItemView: LayoutBarArrangedView {
 
     private lazy var tooltipController = CustomTooltipController(text: item.displayName, view: self)
     private var tooltipTrackingArea: NSTrackingArea?
-    private var appIconPreferenceObservationTask: Task<Void, Never>?
-    /// Drawn when no capture is cached. Re-resolved in drawPlaceholder,
-    /// since the view outlives cache refreshes and the app may start later.
-    private var placeholderImage: NSImage?
-    /// Stops drawPlaceholder from re-running the lookup on every draw.
-    private var placeholderResolvedFromApp = false
+    /// Only ask the owning app for an icon if we actually draw a placeholder.
+    private lazy var placeholder = Self.makePlaceholderImage(for: item)
 
-    private var cachedImage: MenuBarItemImageCache.CapturedImage? {
-        didSet {
-            let previousSize = preferredSize(for: oldValue)
-            let newSize = preferredSize(for: cachedImage)
-            setFrameSize(newSize)
-            if previousSize != newSize {
-                (superview as? LayoutBarContainer)?.itemPreferredSizeDidChange(self)
-            }
-            needsDisplay = true
-        }
-    }
+    private var cachedImage: MenuBarItemImageCache.CapturedImage?
 
     /// Mirrors advanced.alwaysUseAppIconForMenuBarItems.
     private var prefersAppIcon: Bool {
@@ -142,10 +111,6 @@ final class LayoutBarItemView: LayoutBarArrangedView {
     init(appState: AppState, item: MenuBarItem) {
         self.item = item
         self.appState = appState
-        let (image, resolvedFromApp) = Self.makePlaceholderImage(for: item)
-        self.placeholderImage = image
-        self.placeholderResolvedFromApp = resolvedFromApp
-
         let initialImage = appState.imageCache.image(for: item.tag)
         self.cachedImage = initialImage
 
@@ -155,8 +120,6 @@ final class LayoutBarItemView: LayoutBarArrangedView {
         isEnabled = item.isDraggableInLayoutEditor(
             displayBounds: NSScreen.screens.map { CGDisplayBounds($0.displayID) }
         )
-
-        configureCancellables()
     }
 
     @available(*, unavailable)
@@ -244,62 +207,6 @@ final class LayoutBarItemView: LayoutBarArrangedView {
         Task {
             await itemManager.activate(item: representedItem, on: displayID)
         }
-    }
-
-    private func configureCancellables() {
-        let c = Set<AnyCancellable>()
-
-        if let appState {
-            let tag = item.tag
-            imageObservationTask = Task { @MainActor [weak self, weak appState] in
-                var previous: MenuBarItemImageCache.CapturedImage?
-                let changes = observedValues { appState?.imageCache.images[tag] ?? nil }
-                for await image in changes {
-                    guard let self else { return }
-                    guard !MenuBarItemImageCache.CapturedImage.isVisuallyEqual(previous, image) else { continue }
-                    // Only when applied, or a republished copy dedupes and
-                    // strands the stale thumbnail.
-                    guard self.updateCachedImageIfAllowed(image) else { continue }
-                    previous = image
-                }
-            }
-
-            // cachedImage doesn't change, so its didSet can't cover this.
-            appIconPreferenceObservationTask?.cancel()
-            appIconPreferenceObservationTask = Task { @MainActor [weak self, weak appState] in
-                var previous: Bool?
-                let changes = observedValues {
-                    appState?.settings.advanced.alwaysUseAppIconForMenuBarItems
-                }
-                for await prefers in changes {
-                    guard let self, let prefers, prefers != previous else { continue }
-                    previous = prefers
-                    setFrameSize(preferredSize(for: cachedImage))
-                    (superview as? LayoutBarContainer)?.itemPreferredSizeDidChange(self)
-                    needsDisplay = true
-                }
-            }
-
-            // controlledIdentifiers is stored so every read registers a
-            // dependency. Read through effectiveItem to match draw.
-            triggerObservationTask = Task { @MainActor [weak self, weak appState] in
-                let changes = observedValues { [weak self, weak appState] in
-                    guard let self, let appState else { return false }
-                    return appState.settings.triggers.isControlledByTrigger(
-                        identifier: self.effectiveItem.tag.tagIdentifier
-                    )
-                }
-                var previous: Bool?
-                for await controlled in changes {
-                    guard let self else { return }
-                    guard controlled != previous else { continue }
-                    previous = controlled
-                    self.needsDisplay = true
-                }
-            }
-        }
-
-        cancellables = c
     }
 
     /// Only blame macOS for static system items; an unresolved Control
@@ -408,7 +315,8 @@ final class LayoutBarItemView: LayoutBarArrangedView {
 
     override func draw(_: NSRect) {
         // Dimmed so the badge reads as state, not a rendering bug.
-        let fraction: CGFloat = if !isDraggingPlaceholder, isTriggerControlled {
+        let showTrigger = !isDraggingPlaceholder && isTriggerControlled
+        let fraction: CGFloat = if showTrigger {
             Metrics.triggerControlledFraction
         } else {
             Self.iconFraction(
@@ -430,7 +338,7 @@ final class LayoutBarItemView: LayoutBarArrangedView {
 
         // Keep status badges out of the drag placeholder.
         if !isDraggingPlaceholder {
-            if isTriggerControlled {
+            if showTrigger {
                 drawTriggerBadge()
             }
             if Bridging.isProcessUnresponsive(item.ownerPID) {
@@ -504,21 +412,21 @@ final class LayoutBarItemView: LayoutBarArrangedView {
         beginDraggingSession(with: [draggingItem], event: event, source: self)
     }
 
-    @discardableResult
-    private func updateCachedImageIfAllowed(_ image: MenuBarItemImageCache.CapturedImage?) -> Bool {
+    /// Returns whether the row needs to lay out its children again.
+    func updateCachedImage(_ image: MenuBarItemImageCache.CapturedImage?) -> Bool {
         let container = superview as? LayoutBarContainer
         guard Self.shouldUpdateCachedImage(
             hasContainer: container != nil,
             containerAllowsUpdates: container?.canSetArrangedViews ?? true
-        ) else {
+        ), !MenuBarItemImageCache.CapturedImage.isVisuallyEqual(cachedImage, image) else {
             return false
         }
         cachedImage = image
+        needsDisplay = true
+        let size = Self.preferredSize(for: item, image: image)
+        guard bounds.size != size else { return false }
+        setFrameSize(size)
         return true
-    }
-
-    private func preferredSize(for image: MenuBarItemImageCache.CapturedImage?) -> CGSize {
-        Self.preferredSize(for: item, image: image)
     }
 
     private static func preferredSize(
@@ -551,7 +459,7 @@ final class LayoutBarItemView: LayoutBarArrangedView {
     }
 
     @MainActor
-    private static func makePlaceholderImage(for item: MenuBarItem) -> (NSImage?, Bool) {
+    private static func makePlaceholderImage(for item: MenuBarItem) -> (image: NSImage?, resolvedFromApp: Bool) {
         if let icon = resolvedAppIcon(for: item) {
             return (icon, true)
         }
@@ -609,15 +517,12 @@ final class LayoutBarItemView: LayoutBarArrangedView {
         backgroundPath.lineWidth = 1
         backgroundPath.stroke()
 
-        guard var placeholderImage else {
+        guard var placeholderImage = placeholder.image else {
             return
         }
 
-        if !placeholderResolvedFromApp,
-           let icon = Self.resolvedAppIcon(for: item)
-        {
-            self.placeholderImage = icon
-            placeholderResolvedFromApp = true
+        if !placeholder.resolvedFromApp, let icon = Self.resolvedAppIcon(for: item) {
+            placeholder = (icon, true)
             placeholderImage = icon
         }
 

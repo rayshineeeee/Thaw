@@ -6,6 +6,7 @@
 //  Licensed under the GNU GPLv3
 
 import Cocoa
+import Combine
 import Testing
 @testable import Thaw
 
@@ -429,5 +430,74 @@ struct LayoutBarVisibilityTests {
 
         row.setEditorVisible(true)
         #expect(row.documentView is LayoutBarPaddingView)
+    }
+}
+
+@MainActor
+@Suite("Layout row image updates")
+struct LayoutRowImageTests {
+    private func item(_ index: UInt32) -> MenuBarItem {
+        .fixture(
+            tag: .appItem(bundleID: "com.example.layout", title: "Item-\(index)", windowID: index),
+            windowID: index
+        )
+    }
+
+    @Test("One image publication repositions each neighbor at most once")
+    func resizeTogether() async throws {
+        let app = AppState()
+        let items = (1 ... 4).map { item(UInt32($0)) }
+        app.itemManager.itemCache[.visible] = items
+        let row = LayoutBarContainer(appState: app, section: .visible)
+        let ready = ContinuousClock.now + .seconds(3)
+        while row.arrangedViews.count < items.count, ContinuousClock.now < ready {
+            await Task.yield()
+        }
+        let views = row.arrangedViews.compactMap { $0 as? LayoutBarItemView }
+        try #require(views.count == items.count)
+        let last = try #require(views.last)
+        last.postsFrameChangedNotifications = true
+        var positions = Set<CGFloat>()
+        let subscription = NotificationCenter.default.publisher(
+            for: NSView.frameDidChangeNotification,
+            object: last
+        ).sink { _ in positions.insert(last.frame.minX) }
+        defer { subscription.cancel() }
+
+        let thumbnail = try MenuBarItemImageCache.CapturedImage(
+            cgImage: makeOpaqueImage(width: 80, height: 44),
+            scale: 2
+        )
+        app.imageCache.images = Dictionary(uniqueKeysWithValues: items.map { ($0.tag, thumbnail) })
+        let deadline = ContinuousClock.now + .seconds(3)
+        while last.frame.maxX != 160, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(views.map(\.frame.minX) == [0, 40, 80, 120])
+        #expect(views.map(\.frame.width) == [40, 40, 40, 40])
+        #expect(positions.subtracting([72, 120]).isEmpty)
+        withExtendedLifetime(row) {}
+    }
+
+    @Test("Transient, equivalent and same-size captures do not resize a dragging row")
+    func stableThumbnailDuringDrag() throws {
+        let app = AppState()
+        let row = LayoutBarContainer(appState: app, section: .visible)
+        let view = LayoutBarItemView(appState: app, item: item(1))
+        row.arrangedViews = [view]
+        let thumbnail = try MenuBarItemImageCache.CapturedImage(
+            cgImage: makeOpaqueImage(width: 80, height: 44),
+            scale: 2
+        )
+        row.canSetArrangedViews = false
+        #expect(!view.updateCachedImage(thumbnail))
+        #expect(view.bounds.width == 24)
+        app.itemManager.itemCache[.visible] = [view.item]
+        row.resumeArrangedViewUpdatesWithoutAnimation()
+        #expect(view.updateCachedImage(thumbnail))
+        #expect(view.bounds.width == 40)
+        #expect(!view.updateCachedImage(thumbnail))
+        #expect(view.updateCachedImage(nil))
+        #expect(view.bounds.width == 24)
     }
 }
