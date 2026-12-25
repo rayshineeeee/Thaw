@@ -20,6 +20,32 @@ import Testing
 /// ControlItemPair guard succeeds.
 @Suite("Control item recovery")
 struct ControlItemRecoveryTests {
+    @Test("Always Hidden has no divider while disabled and resumes at the current width")
+    func alwaysHiddenDividerTracksEnablement() {
+        let divider = ControlItem.Identifier.alwaysHidden
+        let hidden = ControlItem.Identifier.hidden
+        for state in [ControlItem.HidingState.hideSection, .showSection] {
+            #expect(divider.length(for: state, alwaysHiddenEnabled: false) == nil)
+            let restored = divider.length(for: state, alwaysHiddenEnabled: true)
+            #expect(restored != nil)
+            #expect(restored == hidden.length(for: state, alwaysHiddenEnabled: true))
+        }
+    }
+
+    @Test("Turning off Always Hidden keeps the regular divider and icon in place")
+    func regularSectionsIgnoreAlwaysHiddenEnablement() {
+        let hidden = ControlItem.Identifier.hidden
+        let icon = ControlItem.Identifier.visible
+        let standard = icon.length(for: .showSection, alwaysHiddenEnabled: true)
+        #expect(standard != nil)
+        for enabled in [false, true] {
+            #expect(icon.length(for: .hideSection, alwaysHiddenEnabled: enabled) == standard)
+            #expect(icon.length(for: .showSection, alwaysHiddenEnabled: enabled) == standard)
+            #expect(hidden.length(for: .hideSection, alwaysHiddenEnabled: enabled) == 10000)
+            #expect(hidden.length(for: .showSection, alwaysHiddenEnabled: enabled) == standard)
+        }
+    }
+
     /// The None style provides a real hit target only while dragging.
     @MainActor
     @Test("The temporary divider marker has the same width as its drop target")

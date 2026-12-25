@@ -28,10 +28,10 @@ final class ControlItem {
             }
         }
 
-        /// Returns the length associated with this identifier and
-        /// the given hiding state.
-        func length(for state: HidingState) -> CGFloat {
-            switch self {
+        /// A disabled section needs neither a divider nor its wide-screen spacers.
+        func length(for state: HidingState, alwaysHiddenEnabled: Bool) -> CGFloat? {
+            guard self != .alwaysHidden || alwaysHiddenEnabled else { return nil }
+            return switch self {
             case .visible:
                 Lengths.standard
             case .hidden, .alwaysHidden:
@@ -418,27 +418,23 @@ final class ControlItem {
 
         if identifier == .alwaysHidden, let appState {
             let advancedSettings = appState.settings.advanced
-            let reactToAlwaysHiddenSectionState: () -> Void = { [weak self] in
-                guard let self else { return }
-                if advancedSettings.enableAlwaysHiddenSection {
-                    addToMenuBar()
-                } else {
-                    removeFromMenuBar()
-                }
-            }
 
-            // Re-derive add/remove whenever isVisible changes.
+            // AppKit can change visibility independently of the setting.
             statusItem.publisher(for: \.isVisible)
                 .removeDuplicates()
                 .receive(on: DispatchQueue.main)
-                .sink { _ in reactToAlwaysHiddenSectionState() }
+                .sink { [weak self] isVisible in
+                    guard isVisible != advancedSettings.enableAlwaysHiddenSection else { return }
+                    self?.updateStatusItem()
+                }
                 .store(in: &c)
 
             alwaysHiddenSectionObservationTask?.cancel()
-            alwaysHiddenSectionObservationTask = Task {
+            alwaysHiddenSectionObservationTask = Task { [weak self] in
                 let changes = observedValues { advancedSettings.enableAlwaysHiddenSection }
                 for await _ in changes {
-                    reactToAlwaysHiddenSectionState()
+                    guard let self else { return }
+                    updateStatusItem()
                 }
             }
         }
@@ -562,12 +558,18 @@ final class ControlItem {
     /// Writes only values that changed: on macOS 26 every status item write
     /// leaks Core Animation fence ports inside AppKit.
     private func updateStatusItem() {
-        guard
-            let appState,
-            let button = statusItem.button
-        else {
+        guard let appState else { return }
+        guard let length = identifier.length(
+            for: state,
+            alwaysHiddenEnabled: appState.settings.advanced.enableAlwaysHiddenSection
+        ) else {
+            removeFromMenuBar()
             return
         }
+        if identifier == .alwaysHidden {
+            addToMenuBar()
+        }
+        guard let button = statusItem.button else { return }
 
         let customIceIconIsTemplate = appState.settings.general.customIceIconIsTemplate
         setIfChanged(button, \.font, NSFont.boldSystemFont(ofSize: NSFont.systemFontSize))
@@ -580,7 +582,7 @@ final class ControlItem {
                 hideIceIconCompletely()
                 return
             }
-            updateStatusItemVisibility(true)
+            applyStatusItemLength(length)
             setIfChanged(button, \.appearsDisabled, false)
             setIfChanged(button, \.title, "")
 
@@ -610,13 +612,13 @@ final class ControlItem {
                 setIfChanged(button, \.alphaValue, 1)
                 switch appState.settings.advanced.sectionDividerStyle {
                 case .noDivider:
-                    updateStatusItemVisibility(false)
+                    applyNoDividerPresentation()
                     setIfChanged(button, \.appearsDisabled, true)
                     setIfChanged(button, \.isHighlighted, false)
                     setImage(nil, customIceIconIsTemplate: customIceIconIsTemplate, on: button)
                     setIfChanged(button, \.title, noDividerPresentation.title)
                 case .chevron:
-                    updateStatusItemVisibility(true)
+                    applyStatusItemLength(length)
                     setIfChanged(button, \.appearsDisabled, false)
                     setIfChanged(button, \.title, "")
                     setImage(
@@ -626,7 +628,7 @@ final class ControlItem {
                     )
                 }
             case .hideSection:
-                updateStatusItemVisibility(true)
+                applyStatusItemLength(length)
                 setIfChanged(button, \.appearsDisabled, true)
                 setIfChanged(button, \.isHighlighted, false)
                 setIfChanged(button, \.title, "")
@@ -666,30 +668,23 @@ final class ControlItem {
             .flatMap(adjust)
     }
 
-    /// Updates the visibility of the status item.
-    ///
-    /// The hidden and always-hidden items must stay in the menu bar, since
-    /// their positions define the sections, and isVisible = false removes
-    /// them. So this toggles the width constraint and length instead.
-    private func updateStatusItemVisibility(_ isVisible: Bool) {
-        if isVisible {
-            if let constraint {
-                setIfChanged(constraint, \.isActive, true)
-            }
-            setIfChanged(statusItem, \.length, identifier.length(for: state))
-
-            let shouldUseSpacers = (identifier == .hidden || identifier == .alwaysHidden) && state == .hideSection
-            updateSpacerItems(forHiddenState: shouldUseSpacers)
-        } else {
-            updateSpacerItems(forHiddenState: false)
-            // Keep a real hit target even when the preferred divider style is None.
-            if let constraint {
-                setIfChanged(constraint, \.isActive, false)
-            }
-            let presentation = noDividerPresentation
-            setIfChanged(statusItem, \.length, presentation.statusLength)
-            setWindowWidthIfChanged(presentation.windowWidth)
+    private func applyStatusItemLength(_ length: CGFloat) {
+        if let constraint {
+            setIfChanged(constraint, \.isActive, true)
         }
+        setIfChanged(statusItem, \.length, length)
+        updateSpacerItems(forHiddenState: length == Lengths.expanded)
+    }
+
+    /// An enabled section needs a real drop target even when its divider style is None.
+    private func applyNoDividerPresentation() {
+        removeSpacerItems()
+        if let constraint {
+            setIfChanged(constraint, \.isActive, false)
+        }
+        let presentation = noDividerPresentation
+        setIfChanged(statusItem, \.length, presentation.statusLength)
+        setWindowWidthIfChanged(presentation.windowWidth)
     }
 
     private func setWindowWidthIfChanged(_ width: CGFloat) {
@@ -766,6 +761,8 @@ final class ControlItem {
     }
 
     private func removeFromMenuBar() {
+        // Spacers are independent status items even if AppKit already removed the divider.
+        defer { removeSpacerItems() }
         guard isAddedToMenuBar else {
             return
         }
@@ -783,7 +780,7 @@ final class ControlItem {
 
     /// Updates the status item's visibility without clearing its preferred position.
     private func setIceIconDisplayed(_ shouldShow: Bool) {
-        statusItem.isVisible = true
+        addToMenuBar()
         if shouldShow {
             updateStatusItem()
             return
