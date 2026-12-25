@@ -147,6 +147,28 @@ struct MenuBarItemImageCacheObservationTests {
         #expect(cache.trimmedImages.isEmpty)
     }
 
+    @Test("Thousands of window replacements keep only the current menu icons")
+    @MainActor
+    func repeatedWindowReplacementKeepsOnlyCurrentImages() throws {
+        let cache = MenuBarItemImageCache()
+        let itemCount = 20
+        for generation in 0 ..< 205 {
+            var expected = Set<MenuBarItemTag>()
+            for slot in 0 ..< itemCount {
+                let id = CGWindowID(generation * itemCount + slot + 1)
+                let tag = makeTag(title: "Item-\(slot)", windowID: id)
+                let image = try makeCanvas(width: 64, height: 44) { context in
+                    context.setFillColor(red: CGFloat(generation) / 205, green: CGFloat(slot) / 20, blue: 0, alpha: 1)
+                    context.fill(CGRect(x: 0, y: 0, width: 64, height: 44))
+                }
+                cache.applyRefreshedImages([tag: .init(cgImage: image, scale: 2)])
+                expected.insert(tag)
+            }
+            try #require(Set(cache.images.keys) == expected)
+            try #require(cache.lruEntryCount == itemCount)
+        }
+    }
+
     @Test
     @MainActor
     func simultaneousFreshWindowsSurviveUntilTheirSectionIsCleared() throws {

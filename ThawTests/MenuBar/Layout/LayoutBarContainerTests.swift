@@ -497,6 +497,17 @@ struct LayoutRowImageTests {
         #expect(view.updateCachedImage(thumbnail))
         #expect(view.bounds.width == 40)
         #expect(!view.updateCachedImage(thumbnail))
+        let original = try #require(view.draggingImage()?.tiffRepresentation)
+        let changed = try makeCanvas(width: 80, height: 44) { context in
+            context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 80, height: 44))
+        }
+        let next = MenuBarItemImageCache.CapturedImage(cgImage: changed, scale: 2)
+        let resized = view.updateCachedImage(next)
+        #expect(!resized)
+        let updated = try #require(view.draggingImage()?.tiffRepresentation)
+        #expect(updated != original)
+        #expect(view.bounds.width == 40)
         #expect(view.updateCachedImage(nil))
         #expect(view.bounds.width == 24)
     }
