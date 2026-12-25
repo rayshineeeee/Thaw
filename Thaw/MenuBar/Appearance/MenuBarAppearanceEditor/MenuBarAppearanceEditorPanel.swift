@@ -80,7 +80,11 @@ final class MenuBarAppearanceEditorPanel: NSObject, NSPopoverDelegate {
         NSColorPanel.shared.hidesOnDeactivate = false
     }
 
-    func popoverDidClose(_: Notification) {
+    func popoverDidClose(_ notification: Notification) {
+        guard popover == nil || (notification.object as? NSPopover) === popover else {
+            return
+        }
+        popover = nil
         anchorWindow.orderOut()
         NSColorPanel.shared.hidesOnDeactivate = true
         NSColorPanel.shared.close()

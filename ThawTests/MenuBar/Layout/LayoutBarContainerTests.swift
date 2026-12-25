@@ -395,3 +395,39 @@ struct LayoutBarDragIdentityTests {
         #expect(!reached)
     }
 }
+
+@MainActor
+@Suite("Layout editor visibility")
+struct LayoutBarVisibilityTests {
+    @Test("Hidden settings do not construct an editor or expose stale accessibility children")
+    func hiddenSettingsHaveNoEditor() {
+        let state = AppState()
+        let row = LayoutBarScrollView(appState: state, section: .visible)
+        #expect(row.documentView == nil)
+        #expect(row.accessibilityChildren()?.isEmpty == true)
+    }
+
+    @Test("Showing a row twice preserves it, hiding releases it, and reopening rebuilds it")
+    func editorFollowsWindowVisibility() throws {
+        let state = AppState()
+        let row = LayoutBarScrollView(appState: state, section: .hidden)
+        defer { withExtendedLifetime(state) {} }
+        weak var first: LayoutBarPaddingView?
+        try autoreleasepool {
+            row.setEditorVisible(true)
+            first = try #require(row.documentView as? LayoutBarPaddingView)
+            first?.arrangedViews = [LayoutBarNewItemsBadgeView()]
+            row.setEditorVisible(true)
+            #expect(first === row.documentView)
+            #expect(row.accessibilityChildren()?.count == 1)
+
+            row.setEditorVisible(false)
+            #expect(row.documentView == nil)
+        }
+        #expect(first == nil)
+        #expect(row.accessibilityChildren()?.isEmpty == true)
+
+        row.setEditorVisible(true)
+        #expect(row.documentView is LayoutBarPaddingView)
+    }
+}

@@ -65,6 +65,7 @@ final class MenuBarLayoutEditorPanel: NSObject, NSPopoverDelegate {
         guard popover == nil || (notification.object as? NSPopover) === popover else {
             return
         }
+        popover = nil
         anchorWindow.orderOut()
     }
 
